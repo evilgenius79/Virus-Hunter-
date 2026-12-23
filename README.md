@@ -79,7 +79,7 @@ whole file as the worm. Two things follow:
 | Finding | What `-Fix` does |
 |---|---|
 | **Xred-infected program** (has the original inside) | Extracts the original, puts it in place, quarantines the infected file |
-| **Infected program (wrapper around its hidden original)** - a variant without the usual markers, proven by containing a complete copy of its `._cache_` twin | Quarantines the wrapper and renames the hidden original back |
+| **Infected program (wrapper around its hidden original)** - a variant without the usual markers, proven by containing all (or at least 90%) of its `._cache_` twin | Quarantines the wrapper and renames the hidden original back |
 | **Program missing, hidden original found** (`._cache_<name>.exe` left behind after antivirus deleted the wrapper) | Renames the hidden original back |
 | **Blocked program has a hidden good copy** (antivirus will not let the infected file be read, but its `._cache_` original is beside it) | Removes the blocked file and renames the hidden original back |
 | **The worm itself** - `Synaptics.exe`, `~$cache1`, its folders, its startup entries, its running processes | Ends the process, quarantines the files, removes the entries |
@@ -110,10 +110,11 @@ fingerprint driver is left alone.
 | `-Quick` | Scan only `C:\Users` and removable drives. |
 | `-IncludeDll` | Also inspect `.dll` files (slower; only helps the Ramnit check). |
 | `-SkipArchives` | Do not look inside `.zip` / `.rar` / `.7z` archives. |
+| `-PreferHiddenOriginal` | For a program whose hidden `._cache_` twin differs from it and which could not be proven to be a wrapper: replace it with the twin anyway. Use when you know the named program is the bad one. Never applied to a validly signed program. |
 | `-SkipFileScan` | System checks only. |
 | `-SkipSystemChecks` | File scan only. |
 | `-NoRestorePoint` | With `-Fix`: do not create a System Restore point first. |
-| `-Diagnose <files>` | Explain what stops the given program(s) from starting. Read-only. |
+| `-Diagnose <files>` | Explain what stops the given program(s) from starting, and print a fingerprint of how each file is built (sections, resources, version text, checksum). Read-only. |
 | `-Undo <session folder>` | Put back the quarantined files and registry keys of an earlier `-Fix` run. |
 | `-WorkDir <folder>` | Where logs and the quarantine go (default `C:\VirusHunter`). |
 

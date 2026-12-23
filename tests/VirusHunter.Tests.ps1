@@ -19,6 +19,7 @@ BeforeAll {
         $script:VerdictHook = $null
         $script:ArchiveListHook = $null
         $script:ArchiveToolSearched = $false
+        $script:PreferHidden = $false
         $null = Initialize-Session -Root (Join-Path $dir '_session') -FixMode ([bool]$Fix)
         return $dir
     }
@@ -581,14 +582,77 @@ Describe 'Invoke-FileScan' {
             Test-Path $cache | Should -BeTrue
             (Get-FindingCount MALWARE) | Should -Be 0
             (Get-FindingCount REVIEW) | Should -Be 1
-            $script:Findings[0].Detail | Should -Match 'does not contain the hidden copy'
+            $script:Findings[0].Detail | Should -Match 'not enough to prove it is a wrapper'
+        }
+        It 'accepts a copy that is nearly, but not exactly, the hidden original' {
+            $root = New-Workspace -Fix
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 51 -OverlaySize 600000
+            $altered = Join-Path $root 'altered.bin'
+            $bytes = [System.IO.File]::ReadAllBytes($orig)
+            for ($i = 0x88; $i -lt 0x8C; $i++) { $bytes[$i] = [byte]0x5A }          # a header field
+            for ($i = 90000; $i -lt 90400; $i++) { $bytes[$i] = [byte]($bytes[$i] -bxor 0xFF) }   # a small region
+            [System.IO.File]::WriteAllBytes($altered, $bytes)
+            $cache = Join-Path $root '._cache_Program.exe'; Copy-Item $orig $cache
+            $program = Join-Path $root 'Program.exe'; New-UnmarkedWrapper -Path $program -InnerPath $altered
+            Find-EmbeddedCopy -ContainerPath $program -InnerPath $cache | Should -Be -1
+            $sim = Measure-EmbeddedSimilarity -ContainerPath $program -InnerPath $cache
+            $sim.Fraction | Should -BeGreaterThan 0.95
+            $sim.Fraction | Should -BeLessThan 1
+            $sim.Offset | Should -Be (0x400 + 0x200 + 7000)
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $program) | Should -Be (Get-Hash $orig)
+            Test-Path $cache | Should -BeFalse
+            $script:Stats.ERROR | Should -Be 0
+        }
+        It 'measures no similarity between unrelated programs' {
+            $root = New-Workspace
+            $a = Join-Path $root 'a.bin'; New-TestOriginalProgram -Path $a -Seed 52 -OverlaySize 200000
+            $b = Join-Path $root 'b.bin'; New-TestOriginalProgram -Path $b -Seed 53 -OverlaySize 900000
+            (Measure-EmbeddedSimilarity -ContainerPath $b -InnerPath $a).Fraction | Should -Be 0
+            (Get-WrapperProof -ProgramPath $b -TwinPath $a).Proven | Should -BeFalse
+        }
+        It 'does not call two copies of the same file a wrapper' {
+            $root = New-Workspace
+            $a = Join-Path $root 'a.bin'; New-TestOriginalProgram -Path $a -Seed 54 -OverlaySize 200000
+            $b = Join-Path $root 'b.bin'; Copy-Item $a $b
+            (Get-WrapperProof -ProgramPath $b -TwinPath $a).Proven | Should -BeFalse
+        }
+        It 'replaces an unproven program with its hidden original only when told to' {
+            $root = New-Workspace -Fix
+            $cache = Join-Path $root '._cache_Program.exe'; New-TestOriginalProgram -Path $cache -Seed 55 -OverlaySize 20000
+            $program = Join-Path $root 'Program.exe'; New-TestOriginalProgram -Path $program -Seed 56 -OverlaySize 60000
+            $good = Get-Hash $cache; $bad = Get-Hash $program
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $program) | Should -Be $bad
+            @($script:Findings | Where-Object { $_.Detail -match 'PreferHiddenOriginal' }).Count | Should -Be 1
+
+            $script:PreferHidden = $true
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            $script:PreferHidden = $false
+            (Get-Hash $program) | Should -Be $good
+            Test-Path $cache | Should -BeFalse
+            $script:Stats.ERROR | Should -Be 0
+            Invoke-Undo -SessionDir $script:Session.Dir
+            (Get-Hash $program) | Should -Be $bad
+        }
+        It 'only says what the override would do in scan mode' {
+            $root = New-Workspace
+            $cache = Join-Path $root '._cache_Program.exe'; New-TestOriginalProgram -Path $cache -Seed 57 -OverlaySize 20000
+            $program = Join-Path $root 'Program.exe'; New-TestOriginalProgram -Path $program -Seed 58 -OverlaySize 60000
+            $bad = Get-Hash $program
+            $script:PreferHidden = $true
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            $script:PreferHidden = $false
+            (Get-Hash $program) | Should -Be $bad
+            Test-Path $cache | Should -BeTrue
+            @($script:LogLines | Where-Object { $_ -match 'Would restore' }).Count | Should -Be 1
         }
         It 'is explained by -Diagnose' {
             $root = New-Workspace
             $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 47 -OverlaySize 20000
             Copy-Item $orig (Join-Path $root '._cache_Program.exe')
             $program = Join-Path $root 'Program.exe'; New-UnmarkedWrapper -Path $program -InnerPath $orig
-            (Get-ProgramDiagnosis -LiteralPath $program) -join "`n" | Should -Match 'PROBLEM: this file contains a complete copy of the hidden file'
+            (Get-ProgramDiagnosis -LiteralPath $program) -join "`n" | Should -Match 'PROBLEM: this file contains a complete copy of \._cache_Program\.exe'
         }
     }
 
@@ -1181,6 +1245,22 @@ Describe 'Removable drive root' {
 
 Describe 'Get-ProgramDiagnosis' {
     BeforeAll { $dir = New-Workspace }
+    It 'prints a fingerprint that names the resource holding the embedded program' {
+        $o = Join-Path $dir 'fo.bin'; New-TestOriginalProgram -Path $o -Seed 61
+        $p = Join-Path $dir 'fapp.exe'; New-TestXredWrapper -Path $p -OriginalPath $o
+        $text = (Get-ProgramFingerprint -LiteralPath $p) -join "`n"
+        $text | Should -Match ('SHA-256: ' + (Get-Hash $p))
+        $text | Should -Match 'Sections: \.text'
+        $text | Should -Match 'Resources: RCDATA x5, VERSION x1'
+        $text | Should -Match 'RCDATA / EXERESX: .*<- holds a program'
+        $text | Should -Match 'RCDATA names: .*EXEVSNX'
+        $text | Should -Match 'Version text: .*Synaptics Pointing Device Driver'
+        (Get-ProgramDiagnosis -LiteralPath $p) -join "`n" | Should -Match 'fingerprint'
+    }
+    It 'fingerprints a file that is not a program without failing' {
+        $p = Join-Path $dir 'notpe.exe'; [System.IO.File]::WriteAllText($p, ('junk' * 100))
+        (Get-ProgramFingerprint -LiteralPath $p) -join "`n" | Should -Match 'Not a Windows program'
+    }
     It 'explains an infected program' {
         $o = Join-Path $dir 'o.bin'; New-TestOriginalProgram -Path $o
         $p = Join-Path $dir 'app.exe'; New-TestXredWrapper -Path $p -OriginalPath $o

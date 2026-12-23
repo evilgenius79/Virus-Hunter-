@@ -61,6 +61,13 @@
     listed (never extracted, never changed) and reported when it was packed
     from an infected folder. Reading .rar and .7z needs 7-Zip or WinRAR.
 
+.PARAMETER PreferHiddenOriginal
+    For a program that has a hidden "._cache_" twin beside it which differs
+    from it, and which the tool could not prove to be an infected wrapper:
+    replace the program with the hidden twin anyway (the program goes to
+    quarantine). Use it when you know the named program is the bad one. Never
+    applied to a program with a valid digital signature.
+
 .PARAMETER SkipFileScan
     Run the system checks only.
 
@@ -114,6 +121,7 @@ param(
     [Parameter(ParameterSetName = 'Scan')] [switch]$Quick,
     [Parameter(ParameterSetName = 'Scan')] [switch]$IncludeDll,
     [Parameter(ParameterSetName = 'Scan')] [switch]$SkipArchives,
+    [Parameter(ParameterSetName = 'Scan')] [switch]$PreferHiddenOriginal,
     [Parameter(ParameterSetName = 'Scan')] [switch]$SkipFileScan,
     [Parameter(ParameterSetName = 'Scan')] [switch]$SkipSystemChecks,
     [Parameter(ParameterSetName = 'Scan')] [switch]$NoRestorePoint,
@@ -201,6 +209,7 @@ $script:VerdictHook = $null
 $script:ArchiveListHook = $null
 $script:ArchiveTool = $null
 $script:ArchiveToolSearched = $false
+$script:PreferHidden = $false
 $script:ComShell  = $null
 $script:NativeType = $null
 $script:AvBlocked = 0
@@ -2003,10 +2012,232 @@ function Find-EmbeddedCopy {
     }
 }
 
+function Measure-EmbeddedSimilarity {
+    <#
+        How much of one file is present, in order and unchanged, inside
+        another? Returns @{ Fraction; Offset; Blocks; Matched } where Fraction
+        is 0..1 and Offset is where the inner file's first byte would sit in
+        the container.
+
+        A wrapper sometimes holds a copy of the program that is not perfectly
+        identical to the hidden twin on disk (a few header bytes or a resource
+        can differ), so a 100% match is too strict a test.
+    #>
+    param(
+        [Parameter(Mandatory = $true)] [string]$ContainerPath,
+        [Parameter(Mandatory = $true)] [string]$InnerPath,
+        [int]$ChunkSize = 4194304
+    )
+    $r = @{ Fraction = [double]0; Offset = [long]-1; Blocks = 0; Matched = 0 }
+    $needleLength = 64
+    $container = $null; $inner = $null
+    try {
+        $inner = Open-ReadStream $InnerPath
+        $container = Open-ReadStream $ContainerPath
+        $innerLength = [long]$inner.Length
+        $containerLength = [long]$container.Length
+        if ($innerLength -lt 16384 -or $containerLength -lt 16384) { return $r }
+
+        # 1. A dozen short samples spread through the inner file. Samples made
+        #    of one repeated byte (padding) are useless and are skipped.
+        $samples = New-Object System.Collections.Generic.List[hashtable]
+        $wanted = 12
+        $step = [long][Math]::Floor(($innerLength - 2048) / $wanted)
+        for ($i = 0; $i -lt $wanted; $i++) {
+            for ($try = 0; $try -lt 8; $try++) {
+                $pos = 1024 + ($i * $step) + ($try * 4 * $needleLength)
+                $bytes = Read-FileSpan $inner $pos $needleLength
+                if ($null -eq $bytes) { break }
+                $distinct = New-Object 'System.Collections.Generic.HashSet[byte]'
+                foreach ($b in $bytes) { $null = $distinct.Add($b) }
+                if ($distinct.Count -ge 16) {
+                    $samples.Add(@{ Pos = [long]$pos; Text = $script:Latin1.GetString($bytes) })
+                    break
+                }
+            }
+        }
+        if ($samples.Count -lt 3) { return $r }
+
+        # 2. One pass over the container: where does each sample turn up? Each
+        #    hit votes for the offset the whole inner file would have.
+        $votes = @{}
+        $buf = New-Object byte[] ($ChunkSize + $needleLength)
+        $position = [long]0
+        while ($position -lt $containerLength) {
+            $null = $container.Seek($position, [System.IO.SeekOrigin]::Begin)
+            $read = 0
+            while ($read -lt $buf.Length) {
+                $n = $container.Read($buf, $read, $buf.Length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            if ($read -lt $needleLength) { break }
+            $text = $script:Latin1.GetString($buf, 0, $read)
+            foreach ($sample in $samples) {
+                $from = 0
+                $hits = 0
+                while ($hits -lt 32) {
+                    $hit = $text.IndexOf($sample.Text, $from, [System.StringComparison]::Ordinal)
+                    if ($hit -lt 0 -or $hit -ge $ChunkSize) { break }
+                    $delta = [string](($position + $hit) - $sample.Pos)
+                    if ($votes.ContainsKey($delta)) { $votes[$delta]++ } else { $votes[$delta] = 1 }
+                    $from = $hit + 1
+                    $hits++
+                }
+            }
+            $position += $ChunkSize
+        }
+        if ($votes.Count -eq 0) { return $r }
+
+        # 3. Check the best-supported offsets block by block.
+        $candidates = @($votes.GetEnumerator() | Where-Object { $_.Value -ge 2 } | Sort-Object -Property Value -Descending | Select-Object -First 3)
+        $blockSize = [int][Math]::Min(1048576, [Math]::Max(4096, [Math]::Ceiling($innerLength / 256)))
+        foreach ($c in $candidates) {
+            $delta = [long]$c.Key
+            $blocks = 0; $matched = 0
+            for ($pos = [long]0; $pos -lt $innerLength; $pos += $blockSize) {
+                $n = [int][Math]::Min([long]$blockSize, $innerLength - $pos)
+                $blocks++
+                $at = $pos + $delta
+                if ($at -lt 0 -or ($at + $n) -gt $containerLength) { continue }
+                $a = Read-FileSpan $inner $pos $n
+                $b = Read-FileSpan $container $at $n
+                if ($null -eq $a -or $null -eq $b) { continue }
+                if ([string]::CompareOrdinal($script:Latin1.GetString($a), $script:Latin1.GetString($b)) -eq 0) { $matched++ }
+            }
+            if ($blocks -gt 0) {
+                $fraction = [double]$matched / [double]$blocks
+                if ($fraction -gt $r.Fraction) { $r = @{ Fraction = $fraction; Offset = $delta; Blocks = $blocks; Matched = $matched } }
+            }
+        }
+        return $r
+    }
+    catch { return $r }
+    finally {
+        if ($container) { $container.Dispose() }
+        if ($inner) { $inner.Dispose() }
+    }
+}
+
+function Get-WrapperProof {
+    # Is -ProgramPath a wrapper around -TwinPath? Returns @{ Proven; Text;
+    # Fraction }: Text says what was found, in words for the report.
+    param([string]$ProgramPath, [string]$TwinPath)
+    $twinLeaf = Split-Path -Leaf $TwinPath
+    $result = @{ Proven = $false; Text = ''; Fraction = [double]0 }
+    $at = Find-EmbeddedCopy -ContainerPath $ProgramPath -InnerPath $TwinPath
+    if ($at -ge 0) {
+        $result.Proven = $true
+        $result.Fraction = [double]1
+        $result.Text = "contains a complete copy of $twinLeaf at byte $at"
+        return $result
+    }
+    $sim = Measure-EmbeddedSimilarity -ContainerPath $ProgramPath -InnerPath $TwinPath
+    $result.Fraction = $sim.Fraction
+    $percent = [int][Math]::Floor($sim.Fraction * 100)
+    # 90% of the twin, in order, starting past the program's own first bytes:
+    # two separately built programs never share that much.
+    if ($sim.Fraction -ge 0.90 -and $sim.Offset -ge 512) {
+        $result.Proven = $true
+        $result.Text = "contains $percent% of $twinLeaf, in order, starting at byte $($sim.Offset)"
+    }
+    else { $result.Text = "contains $percent% of $twinLeaf" }
+    return $result
+}
+
+function Get-PEResourceList {
+    # Every resource in a program: @{ Type; Name; Size; Offset }. Used for the
+    # -Diagnose fingerprint.
+    param([System.IO.Stream]$Stream, [hashtable]$PE, [int]$Limit = 600)
+    $list = New-Object System.Collections.Generic.List[hashtable]
+    if (-not $PE.IsPE -or $PE.ResourceRva -le 0) { return $list.ToArray() }
+    $base = ConvertTo-FileOffset $PE $PE.ResourceRva
+    if ($base -lt 0 -or $base -ge $PE.FileLength) { return $list.ToArray() }
+    $labels = @{ 1 = 'CURSOR'; 2 = 'BITMAP'; 3 = 'ICON'; 4 = 'MENU'; 5 = 'DIALOG'; 6 = 'STRING'; 9 = 'ACCELERATOR'; 10 = 'RCDATA'; 11 = 'MESSAGETABLE'; 12 = 'GROUP_CURSOR'; 14 = 'GROUP_ICON'; 16 = 'VERSION'; 24 = 'MANIFEST' }
+    foreach ($t in (Read-ResourceDirectory $Stream $base 0)) {
+        if (-not $t.IsDir) { continue }
+        $typeName = ''
+        if ($t.Named) { $typeName = [string](Read-ResourceName $Stream $base $t.Id) }
+        elseif ($labels.ContainsKey([int]$t.Id)) { $typeName = $labels[[int]$t.Id] }
+        else { $typeName = "#$($t.Id)" }
+        foreach ($n in (Read-ResourceDirectory $Stream $base $t.Offset)) {
+            if ($list.Count -ge $Limit) { break }
+            $name = if ($n.Named) { [string](Read-ResourceName $Stream $base $n.Id) } else { "#$($n.Id)" }
+            $leaf = $n
+            if ($n.IsDir) {
+                $langs = Read-ResourceDirectory $Stream $base $n.Offset
+                if ($langs.Count -eq 0) { continue }
+                $leaf = $langs[0]
+                if ($leaf.IsDir) { continue }
+            }
+            $entry = Read-FileSpan $Stream ($base + $leaf.Offset) 16
+            if ($null -eq $entry) { continue }
+            $rva = [long][System.BitConverter]::ToUInt32($entry, 0)
+            $size = [long][System.BitConverter]::ToUInt32($entry, 4)
+            $list.Add(@{ Type = $typeName; Name = $name; Size = $size; Offset = (ConvertTo-FileOffset $PE $rva) })
+        }
+    }
+    return $list.ToArray()
+}
+
+function Get-ProgramFingerprint {
+    # Plain-text facts about how a program file is put together. Nothing here
+    # runs the file. These lines are what to send when a file is not being
+    # recognised.
+    param([Parameter(Mandatory = $true)] [string]$LiteralPath)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $fs = $null
+    try {
+        $lines.Add("SHA-256: $(Get-FileSha256 $LiteralPath)")
+        $fs = Open-ReadStream $LiteralPath
+        $pe = Get-PEHeader $fs
+        if (-not $pe.IsPE) { $lines.Add("Not a Windows program: $($pe.Reason)"); return $lines.ToArray() }
+        $end = [long]0
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($s in $pe.Sections) {
+            $parts.Add("$($s.Name) $(Format-Size $s.RawSize)")
+            $stop = $s.RawPointer + $s.RawSize
+            if ($s.RawSize -gt 0 -and $stop -gt $end) { $end = $stop }
+        }
+        $lines.Add("Sections: $($parts -join ', ')")
+        $lines.Add(("Build stamp: 0x{0:X8}   Data after the last section: {1}" -f $pe.TimeDateStamp, (Format-Size ([Math]::Max([long]0, $pe.FileLength - $end)))))
+        $resources = @(Get-PEResourceList $fs $pe)
+        if ($resources.Count -eq 0) { $lines.Add('Resources: none') }
+        else {
+            $byType = @($resources | Group-Object -Property { $_.Type } | ForEach-Object { "$($_.Name) x$($_.Count)" })
+            $lines.Add("Resources: $($byType -join ', ')")
+            $big = @($resources | Sort-Object -Property { $_.Size } -Descending | Select-Object -First 8)
+            foreach ($res in $big) {
+                $note = ''
+                if ($res.Offset -ge 0 -and $res.Size -ge 2) {
+                    $head = Read-FileSpan $fs $res.Offset 2
+                    if ($null -ne $head -and $head[0] -eq 0x4D -and $head[1] -eq 0x5A) { $note = '  <- holds a program' }
+                }
+                $lines.Add("  $($res.Type) / $($res.Name): $(Format-Size $res.Size)$note")
+            }
+            $names = @($resources | Where-Object { $_.Type -eq 'RCDATA' } | ForEach-Object { $_.Name } | Select-Object -First 40)
+            if ($names.Count -gt 0) { $lines.Add("RCDATA names: $($names -join ' ')") }
+            $version = @($resources | Where-Object { $_.Type -eq 'VERSION' } | Select-Object -First 1)
+            if ($version.Count -gt 0 -and $version[0].Offset -ge 0 -and $version[0].Size -gt 0) {
+                $raw = Read-FileSpan $fs $version[0].Offset ([int][Math]::Min([long]8192, $version[0].Size))
+                if ($null -ne $raw) {
+                    $words = @([System.Text.Encoding]::Unicode.GetString($raw) -split '[^\x20-\x7E]+' | Where-Object { $_.Trim().Length -ge 3 } | Select-Object -First 24)
+                    $text = ($words -join ' | ')
+                    if ($text.Length -gt 400) { $text = $text.Substring(0, 400) + '...' }
+                    $lines.Add("Version text: $text")
+                }
+            }
+        }
+    }
+    catch { $lines.Add("Fingerprint stopped: $($_.Exception.Message)") }
+    finally { if ($fs) { $fs.Dispose() } }
+    return $lines.ToArray()
+}
+
 function Remove-RedundantCache {
     # After a program has been restored, its hidden "._cache_" twin is just a
     # duplicate. Remove it when it is byte-identical; otherwise leave it.
-    param([string]$ProgramPath)
+    param([string]$ProgramPath, [string]$MatchNote = '')
     $dir = Split-Path -Parent $ProgramPath
     $cache = Join-VHPath $dir ($script:XredCachePrefix + (Split-Path -Leaf $ProgramPath))
     if (-not (Test-VHPath $cache -Leaf)) { return }
@@ -2014,7 +2245,7 @@ function Remove-RedundantCache {
         if ((Get-FileSha256 $cache) -ne (Get-FileSha256 $ProgramPath)) {
             $programSize = (New-Object System.IO.FileInfo($ProgramPath)).Length
             $cacheSize = (New-Object System.IO.FileInfo($cache)).Length
-            Add-Finding -Severity REVIEW -Category 'Hidden copy differs from the program' -Item $cache -Detail "both left in place. Program: $(Format-Size $programSize), $(Get-SignatureSummary $ProgramPath). Hidden copy: $(Format-Size $cacheSize), $(Get-SignatureSummary $cache). The program does not contain the hidden copy, so it could not be proven to be a wrapper"
+            Add-Finding -Severity REVIEW -Category 'Hidden copy differs from the program' -Item $cache -Detail "both left in place. Program: $(Format-Size $programSize), $(Get-SignatureSummary $ProgramPath). Hidden copy: $(Format-Size $cacheSize), $(Get-SignatureSummary $cache). $(if ($MatchNote) { "The program $MatchNote, " } else { 'This is ' })not enough to prove it is a wrapper. If you know the named program is the bad one, run again with -Fix -PreferHiddenOriginal"
             return
         }
         if (-not (Test-FixMode)) { Write-VHLog "Would remove the hidden duplicate: $cache" -Level WOULD; return }
@@ -2205,20 +2436,29 @@ function Invoke-CacheFileCheck {
             $replace = $true
         }
         else {
-            # The program looks ordinary. If it carries a complete copy of the
-            # hidden original inside it, it is a wrapper all the same - one
-            # built in a way the resource markers did not reveal.
-            $at = Find-EmbeddedCopy -ContainerPath $program -InnerPath $CachePath
-            if ($at -lt 0) {
-                Remove-RedundantCache -ProgramPath $program
+            # The program looks ordinary. If it carries the hidden original
+            # inside it (all of it, or nearly all), it is a wrapper all the
+            # same - one built in a way the resource markers did not reveal.
+            $proof = Get-WrapperProof -ProgramPath $program -TwinPath $CachePath
+            if ($proof.Proven) {
+                $script:Scan.Infected++
+                Add-Finding -Severity MALWARE -Category 'Infected program (wrapper around its hidden original)' -Item $program -Detail "$($proof.Text) - it is a wrapper around your real program, of a kind the usual Xred markers did not identify ($($pv.Verdict))"
+                if (Test-FixMode) {
+                    if (-not (Move-ToQuarantine -LiteralPath $program -Reason "wrapper around its hidden original ($($proof.Text))")) { return }
+                }
+                $replace = $true
+            }
+            elseif ($script:PreferHidden -and (Get-SignatureSummary $program) -notlike 'signed by*' -and (Get-FileSha256 $program) -ne (Get-FileSha256 $CachePath)) {
+                Add-Finding -Severity BLOCKER -Category 'Program replaced by its hidden original at your request' -Item $program -Detail "not proven to be a wrapper (it $($proof.Text)); replaced because -PreferHiddenOriginal was given. The program goes to quarantine and can be put back with -Undo"
+                if (Test-FixMode) {
+                    if (-not (Move-ToQuarantine -LiteralPath $program -Reason 'replaced by its hidden original at the user''s request (-PreferHiddenOriginal)')) { return }
+                }
+                $replace = $true
+            }
+            else {
+                Remove-RedundantCache -ProgramPath $program -MatchNote $proof.Text
                 return
             }
-            $script:Scan.Infected++
-            Add-Finding -Severity MALWARE -Category 'Infected program (wrapper around its hidden original)' -Item $program -Detail "contains a complete copy of $(Split-Path -Leaf $CachePath) at byte $at - it is a wrapper around your real program, of a kind the usual Xred markers did not identify ($($pv.Verdict))"
-            if (Test-FixMode) {
-                if (-not (Move-ToQuarantine -LiteralPath $program -Reason 'wrapper around its hidden original (identified by containing a full copy of it)')) { return }
-            }
-            $replace = $true
         }
     }
     if (-not $replace) { return }
@@ -3349,9 +3589,12 @@ function Get-ProgramDiagnosis {
     }
     $twin = Join-VHPath (Split-Path -Parent $LiteralPath) ($script:XredCachePrefix + (Split-Path -Leaf $LiteralPath))
     if (Test-VHPath $twin -Leaf) {
-        $at = Find-EmbeddedCopy -ContainerPath $LiteralPath -InnerPath $twin
-        if ($at -ge 0) { $lines.Add("PROBLEM: this file contains a complete copy of the hidden file beside it ($(Split-Path -Leaf $twin)). It is an infected wrapper; the hidden file is your real program. Run this tool with -Fix on this folder.") }
-        else { $lines.Add("Note: a hidden file with the same name exists beside it ($(Split-Path -Leaf $twin)), $(Format-Size (New-Object System.IO.FileInfo($twin)).Length).") }
+        $proof = Get-WrapperProof -ProgramPath $LiteralPath -TwinPath $twin
+        $twinSize = Format-Size (New-Object System.IO.FileInfo($twin)).Length
+        if ($proof.Proven) { $lines.Add("PROBLEM: this file $($proof.Text). It is an infected wrapper; the hidden file beside it is your real program. Run this tool with -Fix on this folder.") }
+        elseif ($v.Verdict -eq 'XredInfected') { $lines.Add("Note: its hidden original is beside it ($(Split-Path -Leaf $twin), $twinSize).") }
+        else { $lines.Add("Note: a hidden file with the same name is beside it ($(Split-Path -Leaf $twin), $twinSize) and this file $($proof.Text). That was not enough to prove this file is a wrapper. If the hidden one is the copy that works, run -Fix -PreferHiddenOriginal on this folder.") }
+        $lines.Add("Hidden file SHA-256: $(Get-FileSha256 $twin)")
     }
     if ($v.PE -and $v.PE.IsPE) {
         $arch = switch ($v.PE.Machine) { 0x14C { '32-bit (x86)' } 0x8664 { '64-bit (x64)' } 0xAA64 { 'ARM64' } 0x1C4 { 'ARM (32-bit)' } default { 'unknown CPU type 0x{0:X}' -f $v.PE.Machine } }
@@ -3391,6 +3634,8 @@ function Get-ProgramDiagnosis {
             }
         }
     }
+    $lines.Add('--- fingerprint (send these lines if this file is not being recognised) ---')
+    foreach ($f in @(Get-ProgramFingerprint -LiteralPath $LiteralPath)) { $lines.Add($f) }
     $problems = @($lines | Where-Object { $_ -like 'PROBLEM*' }).Count
     if ($problems -eq 0) {
         $lines.Add('Nothing here stops this program from starting. If it still will not open: check Windows Security > Protection history, try it from a Command Prompt to see the error, and check Event Viewer > Windows Logs > Application for a crash entry (a missing runtime or DLL is the usual cause).')
@@ -3545,6 +3790,7 @@ function Invoke-VirusHunter {
         [bool]$QuickScan = $false,
         [bool]$ScanDll = $false,
         [bool]$NoArchives = $false,
+        [bool]$PreferHidden = $false,
         [bool]$NoFileScan = $false,
         [bool]$NoSystemChecks = $false,
         [bool]$NoCheckpoint = $false,
@@ -3553,6 +3799,7 @@ function Invoke-VirusHunter {
     Reset-VirusHunterState
     Reset-ScanCounters
     $script:ArchiveToolSearched = $false
+    $script:PreferHidden = $PreferHidden
     $null = Initialize-Session -Root $SessionRoot -FixMode $FixMode
 
     if (-not $script:Quiet) {
@@ -3708,7 +3955,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     $sessionRoot = Resolve-WorkDir -Preferred $WorkDir
     $scanPaths = @(Expand-PathArgument $Path)
-    $result = @(Invoke-VirusHunter -FixMode ([bool]$Fix) -ScanRoots $scanPaths -QuickScan ([bool]$Quick) -ScanDll ([bool]$IncludeDll) -NoArchives ([bool]$SkipArchives) `
+    $result = @(Invoke-VirusHunter -FixMode ([bool]$Fix) -ScanRoots $scanPaths -QuickScan ([bool]$Quick) -ScanDll ([bool]$IncludeDll) -NoArchives ([bool]$SkipArchives) -PreferHidden ([bool]$PreferHiddenOriginal) `
             -NoFileScan ([bool]$SkipFileScan) -NoSystemChecks ([bool]$SkipSystemChecks) -NoCheckpoint ([bool]$NoRestorePoint) -SessionRoot $sessionRoot)
     $exitCode = [int]$result[-1]
     exit $exitCode
