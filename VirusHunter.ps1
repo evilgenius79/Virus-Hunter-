@@ -348,19 +348,47 @@ function Save-SessionFiles {
 # ============================================================================
 
 function Join-VHPath {
-    # Join-Path without the provider: it never fails because a drive is missing.
+    # Joins two path parts as plain text. Unlike Join-Path / Path.Combine it
+    # never fails on a missing drive or on characters that are not legal in a
+    # path (startup commands found in the registry can contain anything).
     param([string]$Parent, [string]$Child)
     if ([string]::IsNullOrEmpty($Parent)) { return $Child }
     if ([string]::IsNullOrEmpty($Child)) { return $Parent }
     if ($Child -notmatch '^[A-Za-z]:') { $Child = $Child.TrimStart('\', '/') }
-    return [System.IO.Path]::Combine($Parent, $Child)
+    else { return $Child }
+    $sep = [string][System.IO.Path]::DirectorySeparatorChar
+    if ($Parent.EndsWith('\') -or $Parent.EndsWith('/')) { return ($Parent + $Child) }
+    return ($Parent + $sep + $Child)
+}
+
+function Test-VHPath {
+    # Does this file / folder exist? Never throws, whatever the text contains
+    # (Test-Path raises an error on characters such as " < > | under Windows
+    # PowerShell 5.1).
+    param([string]$LiteralPath, [switch]$Leaf, [switch]$Container)
+    if ([string]::IsNullOrWhiteSpace($LiteralPath)) { return $false }
+    try {
+        if ($Leaf) { return [System.IO.File]::Exists($LiteralPath) }
+        if ($Container) { return [System.IO.Directory]::Exists($LiteralPath) }
+        return ([System.IO.File]::Exists($LiteralPath) -or [System.IO.Directory]::Exists($LiteralPath))
+    }
+    catch { return $false }
+}
+
+function Get-VHExtension {
+    # Lower-case extension including the dot ('' when there is none). Text
+    # only, so it cannot fail on odd characters.
+    param([string]$LiteralPath)
+    if ([string]::IsNullOrEmpty($LiteralPath)) { return '' }
+    if ($LiteralPath -match '(\.[^\\/.:"<>|*?\s]+)$') { return $Matches[1].ToLowerInvariant() }
+    return ''
 }
 
 function Get-UserProfileDirectory {
     # Full paths of the folders under C:\Users.
     $usersRoot = 'C:\Users'
     if ($env:SystemDrive) { $usersRoot = Join-VHPath $env:SystemDrive 'Users' }
-    if (-not (Test-Path -LiteralPath $usersRoot -PathType Container)) { return @() }
+    if (-not (Test-VHPath $usersRoot -Container)) { return @() }
     try { return @([System.IO.Directory]::GetDirectories($usersRoot)) } catch { return @() }
 }
 
@@ -955,7 +983,7 @@ function Export-XredOriginal {
             $result.Detail = "the embedded original is not usable ($($final.Verdict): $($final.Detail))"
             return $result
         }
-        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction Stop }
+        if (Test-VHPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction Stop }
         [System.IO.File]::Move($current, $Destination)
         $null = $temps.Remove($current)
         $result.Success = $true
@@ -968,7 +996,7 @@ function Export-XredOriginal {
     }
     finally {
         foreach ($t in $temps) {
-            if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+            if (Test-VHPath $t) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
         }
     }
 }
@@ -1133,7 +1161,7 @@ function Repair-XredWorkbook {
         $result.Detail = $_.Exception.Message
         if ($dst) { $dst.Dispose(); $dst = $null }
         if ($dstStream) { $dstStream.Dispose(); $dstStream = $null }
-        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }
+        if (Test-VHPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue }
         return $result
     }
     finally {
@@ -1248,7 +1276,7 @@ function Move-ToQuarantine {
         Write-VHLog "Would quarantine: $LiteralPath" -Level WOULD
         return $false
     }
-    if (-not (Test-Path -LiteralPath $LiteralPath -PathType Leaf)) { return $true }
+    if (-not (Test-VHPath $LiteralPath -Leaf)) { return $true }
     try {
         $null = New-Item -ItemType Directory -Path $script:Session.QuarantineDir -Force
         $attributes = [int][System.IO.File]::GetAttributes($LiteralPath)
@@ -1326,8 +1354,8 @@ function Invoke-Undo {
     # Puts back everything a previous -Fix run recorded in its manifest.
     param([Parameter(Mandatory = $true)] [string]$SessionDir)
     $manifestPath = $SessionDir
-    if (Test-Path -LiteralPath $SessionDir -PathType Container) { $manifestPath = Join-VHPath $SessionDir 'manifest.json' }
-    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    if (Test-VHPath $SessionDir -Container) { $manifestPath = Join-VHPath $SessionDir 'manifest.json' }
+    if (-not (Test-VHPath $manifestPath -Leaf)) {
         Write-VHLog "No manifest.json found at '$SessionDir' - nothing to undo." -Level ERROR
         return
     }
@@ -1341,22 +1369,22 @@ function Invoke-Undo {
             switch ($e.Type) {
                 'File' {
                     $stored = Join-VHPath (Join-VHPath $baseDir 'quarantine') $e.Stored
-                    if (-not (Test-Path -LiteralPath $stored)) { Write-VHLog "Quarantined copy is missing for: $($e.OriginalPath)" -Level ERROR; break }
-                    if (Test-Path -LiteralPath $e.OriginalPath) {
+                    if (-not (Test-VHPath $stored)) { Write-VHLog "Quarantined copy is missing for: $($e.OriginalPath)" -Level ERROR; break }
+                    if (Test-VHPath $e.OriginalPath) {
                         $keep = '{0}.vh-replaced' -f $e.OriginalPath
-                        if (Test-Path -LiteralPath $keep) { $keep = '{0}.vh-replaced-{1}' -f $e.OriginalPath, $e.Id }
+                        if (Test-VHPath $keep) { $keep = '{0}.vh-replaced-{1}' -f $e.OriginalPath, $e.Id }
                         [System.IO.File]::Move($e.OriginalPath, $keep)
                         Write-VHLog "Kept the current file as: $keep" -Level INFO
                     }
                     $parent = Split-Path -Parent $e.OriginalPath
-                    if ($parent -and -not (Test-Path -LiteralPath $parent)) { $null = New-Item -ItemType Directory -Path $parent -Force }
+                    if ($parent -and -not (Test-VHPath $parent)) { $null = New-Item -ItemType Directory -Path $parent -Force }
                     Unprotect-FileCopy -Source $stored -Destination $e.OriginalPath -KeyBase64 $manifest.Key -IvBase64 $e.IV
                     if ((Get-FileSha256 $e.OriginalPath) -ne $e.Sha256) { Write-VHLog "Restored file does not match its recorded checksum: $($e.OriginalPath)" -Level ERROR; break }
                     try { [System.IO.File]::SetAttributes($e.OriginalPath, [System.IO.FileAttributes][int]$e.Attributes) } catch { $null = $_ }
                     Write-VHLog "Restored: $($e.OriginalPath)" -Level FIXED
                 }
                 'Renamed' {
-                    if ((Test-Path -LiteralPath $e.To) -and -not (Test-Path -LiteralPath $e.From)) {
+                    if ((Test-VHPath $e.To) -and -not (Test-VHPath $e.From)) {
                         [System.IO.File]::Move($e.To, $e.From)
                         try { [System.IO.File]::SetAttributes($e.From, [System.IO.FileAttributes][int]$e.Attributes) } catch { $null = $_ }
                         Write-VHLog "Moved back: $($e.To) -> $($e.From)" -Level FIXED
@@ -1465,7 +1493,7 @@ function Backup-RegKey {
         $name = 'reg{0:D4}.reg' -f ($script:Session.RegBackups.Count)
         $file = Join-VHPath $script:Session.RegistryDir $name
         $null = & reg.exe export $KeyPath $file /y /reg:64 2>&1
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $file)) {
+        if ($LASTEXITCODE -eq 0 -and (Test-VHPath $file)) {
             $null = Add-ManifestEntry @{ Type = 'Registry'; Key = $KeyPath; Stored = (Join-VHPath 'registry' $name) }
         }
         else { Write-VHLog "Could not export registry key before changing it: $KeyPath" -Level ERROR }
@@ -1614,11 +1642,11 @@ function Resolve-ProgramPath {
     if ($Program -match '^(?:[A-Za-z]:\\|\\\\|/)') { return $Program }
     $win = Get-WindowsDirectory
     $names = @($Program)
-    if ([System.IO.Path]::GetExtension($Program) -eq '') { $names += "$Program.exe" }
+    if ((Get-VHExtension $Program) -eq '') { $names += "$Program.exe" }
     foreach ($dir in @((Join-VHPath $win 'System32'), $win, (Join-VHPath $win 'SysWOW64'))) {
         foreach ($n in $names) {
             $candidate = Join-VHPath $dir $n
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            if (Test-VHPath $candidate -Leaf) { return $candidate }
         }
     }
     return $null
@@ -1698,8 +1726,8 @@ function Get-AutostartAssessment {
     foreach ($p in @(Get-PathsFromCommand $Command)) { if (-not $paths.Contains($p)) { $paths.Add($p) } }
 
     foreach ($p in $paths) {
-        if (Test-Path -LiteralPath $p -PathType Leaf) {
-            $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+        if (Test-VHPath $p -Leaf) {
+            $ext = Get-VHExtension $p
             if (($script:RunnableExtensions -contains $ext) -or $ext -eq '.dll') {
                 $v = Get-CachedVerdict $p
                 if (Test-MalwareVerdict $v.Verdict) {
@@ -1722,7 +1750,7 @@ function Get-AutostartAssessment {
         $a.Reasons = $reasons
         return $a
     }
-    if ($a.Exe -and ($a.Exe -match '^(?:[A-Za-z]:\\|\\\\)') -and -not (Test-Path -LiteralPath $a.Exe)) {
+    if ($a.Exe -and ($a.Exe -match '^(?:[A-Za-z]:\\|\\\\)') -and -not (Test-VHPath $a.Exe)) {
         $a.Level = 'Dead'
         $a.Reasons = @('the program it starts no longer exists')
     }
@@ -1770,7 +1798,7 @@ function Remove-RedundantCache {
     param([string]$ProgramPath)
     $dir = Split-Path -Parent $ProgramPath
     $cache = Join-VHPath $dir ($script:XredCachePrefix + (Split-Path -Leaf $ProgramPath))
-    if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { return }
+    if (-not (Test-VHPath $cache -Leaf)) { return }
     try {
         if ((Get-FileSha256 $cache) -ne (Get-FileSha256 $ProgramPath)) {
             Add-Finding -Severity REVIEW -Category 'Hidden copy differs from the program' -Item $cache -Detail 'left in place; compare it with the program next to it'
@@ -1879,7 +1907,7 @@ function Invoke-CacheFileCheck {
     # Handles a hidden "._cache_<name>.exe" file: the clean original Xred keeps
     # beside a program it has wrapped.
     param([Parameter(Mandatory = $true)] [string]$CachePath)
-    if (-not (Test-Path -LiteralPath $CachePath -PathType Leaf)) { return }
+    if (-not (Test-VHPath $CachePath -Leaf)) { return }
     $dir = Split-Path -Parent $CachePath
     $name = (Split-Path -Leaf $CachePath).Substring($script:XredCachePrefix.Length)
     if ($name -eq '') { return }
@@ -1902,7 +1930,7 @@ function Invoke-CacheFileCheck {
     }
 
     $replace = $false
-    if (-not (Test-Path -LiteralPath $program)) {
+    if (-not (Test-VHPath $program)) {
         Add-Finding -Severity BLOCKER -Category 'Program missing, hidden original found' -Item $program -Detail "the infected copy is gone (usually removed by antivirus) but the clean original is still here, hidden, as $(Split-Path -Leaf $CachePath)"
         $replace = $true
     }
@@ -1951,10 +1979,10 @@ function Get-UniquePath {
     # "X.xlsx", or "X (recovered).xlsx", "X (recovered 2).xlsx" ... if taken.
     param([string]$Directory, [string]$BaseName, [string]$Extension)
     $candidate = Join-VHPath $Directory ($BaseName + $Extension)
-    if (-not (Test-Path -LiteralPath $candidate)) { return $candidate }
+    if (-not (Test-VHPath $candidate)) { return $candidate }
     $candidate = Join-VHPath $Directory ("$BaseName (recovered)$Extension")
     $n = 2
-    while (Test-Path -LiteralPath $candidate) {
+    while (Test-VHPath $candidate) {
         $candidate = Join-VHPath $Directory ("$BaseName (recovered $n)$Extension")
         $n++
     }
@@ -2024,8 +2052,8 @@ function Invoke-FileScan {
     $stack = New-Object 'System.Collections.Generic.Stack[string]'
     foreach ($root in $Roots) {
         if ([string]::IsNullOrWhiteSpace($root)) { continue }
-        if (Test-Path -LiteralPath $root -PathType Leaf) {
-            $ext = [System.IO.Path]::GetExtension($root).ToLowerInvariant()
+        if (Test-VHPath $root -Leaf) {
+            $ext = Get-VHExtension $root
             $leaf = Split-Path -Leaf $root
             if ($leaf.StartsWith($script:XredCachePrefix, [System.StringComparison]::OrdinalIgnoreCase)) { Invoke-CacheFileCheck -CachePath $root }
             elseif ($ext -eq '.xlsm') { Invoke-WorkbookFileCheck -LiteralPath $root }
@@ -2033,7 +2061,7 @@ function Invoke-FileScan {
             else { Invoke-ProgramFileCheck -LiteralPath $root }
             continue
         }
-        if (Test-Path -LiteralPath $root -PathType Container) { $stack.Push($root) }
+        if (Test-VHPath $root -Container) { $stack.Push($root) }
         else { Write-VHLog "Scan location not found: $root" -Level ERROR }
     }
 
@@ -2172,7 +2200,7 @@ function Invoke-KnownLocationCheck {
         (Join-VHPath $win 'SysWOW64\Synaptics')
     )
     foreach ($folder in $folders) {
-        if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+        if (-not (Test-VHPath $folder -Container)) { continue }
         # A genuine Synaptics driver may own a folder of the same name, so the
         # folder is only treated as the worm's when a file in it proves it.
         $proof = $null
@@ -2193,7 +2221,7 @@ function Invoke-KnownLocationCheck {
     }
 
     $neshta = Join-VHPath $win 'svchost.com'
-    if (Test-Path -LiteralPath $neshta -PathType Leaf) {
+    if (Test-VHPath $neshta -Leaf) {
         $v = Get-CachedVerdict $neshta
         if ($v.Verdict -like 'Neshta*') {
             Add-Finding -Severity MALWARE -Category 'Neshta virus' -Item $neshta -Detail 'the Neshta virus body; it hooks every .exe you start'
@@ -2267,7 +2295,7 @@ function Invoke-StartupFolderCheck {
         $dirs.Add((Join-VHPath $userDir 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'))
     }
     foreach ($dir in $dirs) {
-        if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        if (-not $dir -or -not (Test-VHPath $dir -Container)) { continue }
         foreach ($f in @(Get-ChildItem -LiteralPath $dir -Force -File -ErrorAction SilentlyContinue)) {
             if ($f.Name -ieq 'desktop.ini') { continue }
             $ext = $f.Extension.ToLowerInvariant()
@@ -2544,7 +2572,7 @@ function Invoke-IfeoCheck {
                 Add-Finding -Severity MALWARE -Category 'Program start hijacked (IFEO)' -Item $item -Detail ($a.Reasons -join '; ')
                 $null = Remove-RegValueTracked $key 'Debugger'
             }
-            elseif (-not $resolved -or -not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            elseif (-not $resolved -or -not (Test-VHPath $resolved -Leaf)) {
                 Add-Finding -Severity BLOCKER -Category 'Program blocked from starting (IFEO)' -Item $item -Detail "'$sub' is redirected to a program that does not exist, so it can never start"
                 $null = Remove-RegValueTracked $key 'Debugger'
             }
@@ -2657,7 +2685,7 @@ function Invoke-DefenderHistoryCheck {
             foreach ($res in @($d.Resources)) {
                 if ([string]$res -notmatch '^file:_(.+)$') { continue }
                 $file = $Matches[1]
-                $ext = [System.IO.Path]::GetExtension($file).ToLowerInvariant()
+                $ext = Get-VHExtension $file
                 if ((@('.exe', '.xlsm', '.dll', '.com', '.scr') -notcontains $ext)) { continue }
                 $id = $file.ToLowerInvariant()
                 if (-not $seen.ContainsKey($id)) { $seen[$id] = $threat }
@@ -2666,7 +2694,7 @@ function Invoke-DefenderHistoryCheck {
     }
     catch { Write-VHLog "Defender history could not be read: $($_.Exception.Message)" -Level INFO; return }
 
-    $missing = @($seen.Keys | Where-Object { -not (Test-Path -LiteralPath $_) } | Sort-Object)
+    $missing = @($seen.Keys | Where-Object { -not (Test-VHPath $_) } | Sort-Object)
     if ($missing.Count -eq 0) { return }
     Add-Finding -Severity BLOCKER -Category 'Removed by Microsoft Defender' -Item "$($missing.Count) program file(s)" -Detail 'Defender detected these and they are no longer on disk (list follows). Infected-by-Xred programs can be recovered: restore them from Windows Security > Protection history, then run this tool with -Fix'
     $shown = 0
@@ -2680,7 +2708,7 @@ function Invoke-DefenderHistoryCheck {
 function Invoke-HostsCheck {
     param([string]$HostsPath)
     if (-not $HostsPath) { $HostsPath = Join-VHPath (Get-WindowsDirectory) 'System32\drivers\etc\hosts' }
-    if (-not (Test-Path -LiteralPath $HostsPath -PathType Leaf)) { return }
+    if (-not (Test-VHPath $HostsPath -Leaf)) { return }
     $lines = [System.IO.File]::ReadAllLines($HostsPath)
     $keep = New-Object System.Collections.Generic.List[string]
     $bad = 0
@@ -2745,7 +2773,7 @@ function Invoke-OfficeCheck {
     }
     foreach ($userDir in @(Get-UserProfileDirectory)) {
         $xlstart = Join-VHPath $userDir 'AppData\Roaming\Microsoft\Excel\XLSTART'
-        if (-not (Test-Path -LiteralPath $xlstart -PathType Container)) { continue }
+        if (-not (Test-VHPath $xlstart -Container)) { continue }
         foreach ($f in @(Get-ChildItem -LiteralPath $xlstart -Force -File -ErrorAction SilentlyContinue)) {
             $ext = $f.Extension.ToLowerInvariant()
             if (($script:RunnableExtensions -contains $ext) -or ($script:ScriptExtensions -contains $ext)) {
@@ -2761,11 +2789,11 @@ function Invoke-OfficeCheck {
 function Invoke-RemovableDriveCheck {
     param([string[]]$Roots)
     foreach ($root in $Roots) {
-        if (-not $root -or -not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        if (-not $root -or -not (Test-VHPath $root -Container)) { continue }
         Write-VHLog "Checking drive root $root" -Level INFO
 
         $inf = Join-VHPath $root 'autorun.inf'
-        if (Test-Path -LiteralPath $inf -PathType Leaf) {
+        if (Test-VHPath $inf -Leaf) {
             $text = ''
             try { $text = [System.IO.File]::ReadAllText($inf) } catch { $text = '' }
             $reason = $null
@@ -2776,7 +2804,7 @@ function Invoke-RemovableDriveCheck {
                 if ($leaf -ieq 'Synaptics.exe') { $reason = 'starts Synaptics.exe - the Xred worm''s USB launcher'; break }
                 $target = $exe
                 if ($exe -notmatch '^(?:[A-Za-z]:\\|\\\\)') { $target = Join-VHPath $root $exe }
-                if (Test-Path -LiteralPath $target -PathType Leaf) {
+                if (Test-VHPath $target -Leaf) {
                     $v = Get-CachedVerdict $target
                     if (Test-MalwareVerdict $v.Verdict) { $reason = "starts $leaf, which is $($v.Verdict)"; break }
                 }
@@ -2798,7 +2826,7 @@ function Invoke-RemovableDriveCheck {
                 if (-not $cmd) { continue }
                 $sibling = Join-VHPath $root $f.BaseName
                 $decoy = $false
-                if (Test-Path -LiteralPath $sibling) {
+                if (Test-VHPath $sibling) {
                     $sib = Get-Item -LiteralPath $sibling -Force -ErrorAction SilentlyContinue
                     if ($sib -and (($sib.Attributes -band [System.IO.FileAttributes]::Hidden) -ne 0)) { $decoy = $true }
                 }
@@ -2838,13 +2866,13 @@ function Get-ProgramDiagnosis {
     # start with "PROBLEM" are things that stop it from running.
     param([Parameter(Mandatory = $true)] [string]$LiteralPath)
     $lines = New-Object System.Collections.Generic.List[string]
-    if (-not (Test-Path -LiteralPath $LiteralPath -PathType Leaf)) {
+    if (-not (Test-VHPath $LiteralPath -Leaf)) {
         $lines.Add('PROBLEM: the file does not exist. If it vanished recently, look in your antivirus quarantine / Protection history.')
         $dir = Split-Path -Parent $LiteralPath
         $leaf = Split-Path -Leaf $LiteralPath
         if ($dir -and $leaf) {
             $cache = Join-VHPath $dir ($script:XredCachePrefix + $leaf)
-            if (Test-Path -LiteralPath $cache -PathType Leaf) { $lines.Add("  A hidden original exists next to it: $cache  (run this tool with -Fix to put it back)") }
+            if (Test-VHPath $cache -Leaf) { $lines.Add("  A hidden original exists next to it: $cache  (run this tool with -Fix to put it back)") }
         }
         return $lines.ToArray()
     }
@@ -2914,7 +2942,7 @@ function Invoke-Diagnose {
     param([string[]]$Paths)
     foreach ($p in $Paths) {
         $targets = @()
-        if (Test-Path -LiteralPath $p -PathType Container) {
+        if (Test-VHPath $p -Container) {
             $targets = @(Get-ChildItem -LiteralPath $p -Filter '*.exe' -File -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
             if ($targets.Count -eq 0) { Write-VHLog "No .exe files directly inside: $p" -Level INFO }
         }
@@ -2942,7 +2970,7 @@ function Get-ScanRoot {
     try { $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady }) } catch { $drives = @() }
     if ($QuickScan) {
         $usersRoot = if ($env:SystemDrive) { Join-VHPath $env:SystemDrive 'Users' } else { $null }
-        if ($usersRoot -and (Test-Path -LiteralPath $usersRoot)) { $roots.Add($usersRoot) }
+        if ($usersRoot -and (Test-VHPath $usersRoot)) { $roots.Add($usersRoot) }
         foreach ($d in $drives) { if ($d.DriveType -eq [System.IO.DriveType]::Removable) { $roots.Add($d.RootDirectory.FullName) } }
     }
     else {
@@ -3137,7 +3165,7 @@ function Expand-PathArgument {
     foreach ($v in $Values) {
         if ([string]::IsNullOrWhiteSpace($v)) { continue }
         $parts = @($v)
-        if ($v.Contains(',') -and -not (Test-Path -LiteralPath $v)) { $parts = @($v -split ',') }
+        if ($v.Contains(',') -and -not (Test-VHPath $v)) { $parts = @($v -split ',') }
         foreach ($part in $parts) {
             $t = $part.Trim().Trim('"').Trim()
             if ($t -match '^[A-Za-z]:$') { $t = $t + '\' }

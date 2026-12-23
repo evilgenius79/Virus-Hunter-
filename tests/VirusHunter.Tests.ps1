@@ -20,7 +20,25 @@ BeforeAll {
         return $dir
     }
     function Get-Hash { param($Path) return (Get-FileSha256 $Path) }
+
+    # Pester's $TestDrive sits under the user's Temp folder on Windows, and "a
+    # startup program that runs from Temp" is something the scanner flags on
+    # purpose. Tests that need an ordinary-looking program location use this
+    # folder instead (removed again in AfterAll).
+    $script:NeutralDirs = New-Object System.Collections.Generic.List[string]
+    function New-NeutralDir {
+        $base = $TestDrive
+        if ($env:OS -eq 'Windows_NT' -and $env:ProgramData) { $base = $env:ProgramData }
+        $dir = Join-Path $base ('VirusHunterTest-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path (Join-Path $dir 'App')
+        $script:NeutralDirs.Add($dir)
+        return (Join-Path $dir 'App')
+    }
     function Get-FindingCount { param($Severity) return @($script:Findings | Where-Object { $_.Severity -eq $Severity }).Count }
+}
+
+AfterAll {
+    foreach ($d in $script:NeutralDirs) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Describe 'Get-FileVerdict' {
@@ -464,6 +482,30 @@ Describe 'Command-line analysis' {
         @(Get-CommandSuspicion $Command).Count | Should -Be 0
     }
 
+    It 'never throws on a command full of odd characters: <Command>' -ForEach @(
+        @{ Command = 'rundll32.exe javascript:"\..\mshtml,RunHTMLApplication ";alert(1)' }
+        @{ Command = '"C:\a<b>|c?.exe" /x' }
+        @{ Command = 'cmd /c "echo hi > C:\x|y*.txt" & "D:\q?.exe"' }
+        @{ Command = '"' }
+        @{ Command = 'C:\Program Files\A "B" C\d.exe' }
+        @{ Command = '|<>*?:"' }
+    ) {
+        { Get-AutostartAssessment $Command } | Should -Not -Throw
+        { Get-CommandSuspicion $Command } | Should -Not -Throw
+        { Resolve-ProgramPath $Command } | Should -Not -Throw
+    }
+    It 'checks paths and extensions without ever throwing' {
+        Test-VHPath 'C:\a"b<c>|d' | Should -BeFalse
+        Test-VHPath '' | Should -BeFalse
+        Test-VHPath $TestDrive -Container | Should -BeTrue
+        Test-VHPath $TestDrive -Leaf | Should -BeFalse
+        Get-VHExtension 'C:\x\Thing.EXE' | Should -Be '.exe'
+        Get-VHExtension 'C:\x.y\noext' | Should -Be ''
+        Get-VHExtension 'a"b<c>.scr' | Should -Be '.scr'
+        Join-VHPath 'C:\Windows' 'System32' | Should -Match '^C:\\Windows.System32$'
+        Join-VHPath 'Z:\not there' 'a"b|c.exe' | Should -Match 'a"b\|c\.exe$'
+    }
+
     It 'knows the worm''s install paths' {
         Test-XredInstallPath 'C:\ProgramData\Synaptics\Synaptics.exe' | Should -BeTrue
         Test-XredInstallPath 'C:\Windows\SysWOW64\Synaptics\Synaptics.exe' | Should -BeTrue
@@ -482,7 +524,7 @@ Describe 'Command-line analysis' {
             (Get-AutostartAssessment 'C:\ProgramData\Synaptics\Synaptics.exe').Level | Should -Be 'Malware'
         }
         It 'rates a clean existing program as Ok' {
-            $p = Join-Path $dir 'good.exe'; New-TestOriginalProgram -Path $p
+            $p = Join-Path (New-NeutralDir) 'good.exe'; New-TestOriginalProgram -Path $p
             (Get-AutostartAssessment ('"{0}"' -f $p)).Level | Should -Be 'Ok'
         }
         It 'rates a missing program as Dead' {
@@ -647,7 +689,7 @@ Describe 'Registry checks (in-memory registry)' {
             $hklm = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
             $o = Join-Path $dir 'o.bin'; New-TestOriginalProgram -Path $o
             $bad = Join-Path $dir 'updater.exe'; New-TestXredWrapper -Path $bad -OriginalPath $o
-            $good = Join-Path $dir 'good.exe'; New-TestOriginalProgram -Path $good
+            $good = Join-Path (New-NeutralDir) 'good.exe'; New-TestOriginalProgram -Path $good
             Set-FakeRegValue $reg $run 'Synaptics Pointing Device Driver' 'C:\ProgramData\Synaptics\Synaptics.exe'
             Set-FakeRegValue $reg $run 'Updater' ('"{0}" /bg' -f $bad)
             Set-FakeRegValue $reg $run 'Good' ('"{0}"' -f $good)
@@ -667,7 +709,7 @@ Describe 'Registry checks (in-memory registry)' {
         }
         It 'does not touch a genuine Synaptics driver entry' {
             $run = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
-            $real = Join-Path $dir 'SynTPEnh.exe'; New-TestOriginalProgram -Path $real
+            $real = Join-Path (New-NeutralDir) 'SynTPEnh.exe'; New-TestOriginalProgram -Path $real
             Set-FakeRegValue $reg $run 'SynTPEnh' ('"{0}"' -f $real)
             Invoke-RunKeyCheck
             $script:Findings.Count | Should -Be 0
