@@ -79,6 +79,7 @@ whole file as the worm. Two things follow:
 | Finding | What `-Fix` does |
 |---|---|
 | **Xred-infected program** (has the original inside) | Extracts the original, puts it in place, quarantines the infected file |
+| **Infected program (wrapper around its hidden original)** - a variant without the usual markers, proven by containing a complete copy of its `._cache_` twin | Quarantines the wrapper and renames the hidden original back |
 | **Program missing, hidden original found** (`._cache_<name>.exe` left behind after antivirus deleted the wrapper) | Renames the hidden original back |
 | **Blocked program has a hidden good copy** (antivirus will not let the infected file be read, but its `._cache_` original is beside it) | Removes the blocked file and renames the hidden original back |
 | **The worm itself** - `Synaptics.exe`, `~$cache1`, its folders, its startup entries, its running processes | Ends the process, quarantines the files, removes the entries |

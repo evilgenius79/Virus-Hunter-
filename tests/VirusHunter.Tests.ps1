@@ -84,6 +84,25 @@ Describe 'Get-FileVerdict' {
         New-TestPE -Path $p -RcData $rc
         (Get-FileVerdict -LiteralPath $p).Verdict | Should -Be 'XredSuspect'
     }
+    It 'recognises a wrapper that has the embedded original but not the version marker' {
+        $o = Join-Path $dir 'ov.exe'; New-TestOriginalProgram -Path $o -Seed 31
+        $rc = New-Object System.Collections.Specialized.OrderedDictionary
+        $rc['EXERESX'] = [System.IO.File]::ReadAllBytes($o)
+        $p = Join-Path $dir 'packed-variant.exe'
+        New-TestPE -Path $p -RcData $rc
+        $v = Get-FileVerdict -LiteralPath $p
+        $v.Verdict | Should -Be 'XredInfected'
+        $out = Join-Path $dir 'packed-variant.out'
+        (Export-XredOriginal -LiteralPath $p -Destination $out).Success | Should -BeTrue
+        (Get-Hash $out) | Should -Be (Get-Hash $o)
+    }
+    It 'only suspects an EXERESX resource that does not hold a program' {
+        $rc = New-Object System.Collections.Specialized.OrderedDictionary
+        $rc['EXERESX'] = (New-Object byte[] 300)
+        $p = Join-Path $dir 'odd.exe'
+        New-TestPE -Path $p -RcData $rc
+        (Get-FileVerdict -LiteralPath $p).Verdict | Should -Be 'XredSuspect'
+    }
     It 'does not mistake the synaptics-recover decoy for an infection' {
         $rc = New-Object System.Collections.Specialized.OrderedDictionary
         $rc['EXEVSNX'] = [byte[]](1); $rc['EXERESX'] = [byte[]](1, 2, 3); $rc['XLSM'] = [byte[]](1); $rc['_114514'] = [byte[]](1)
@@ -482,6 +501,95 @@ Describe 'Invoke-FileScan' {
         Test-IsAntivirusBlock (New-Object System.IO.IOException('deleted', -2147024670)) | Should -BeTrue
         Test-IsAntivirusBlock (New-Object System.IO.IOException('sharing violation', -2147024864)) | Should -BeFalse
         Test-IsAntivirusBlock (New-Object System.UnauthorizedAccessException('denied')) | Should -BeFalse
+    }
+
+    Context 'a wrapper of a kind the markers do not identify' {
+        BeforeAll {
+            function New-UnmarkedWrapper {
+                # An ordinary-looking program that happens to carry a full copy
+                # of another file inside it, with no Xred resource markers.
+                param([string]$Path, [string]$InnerPath, [int]$Lead = 7000, [int]$Tail = 900)
+                $inner = [System.IO.File]::ReadAllBytes($InnerPath)
+                $rand = New-Object System.Random(99)
+                $before = New-Object byte[] $Lead; $rand.NextBytes($before)
+                $after = New-Object byte[] $Tail; $rand.NextBytes($after)
+                $overlay = New-Object byte[] ($before.Length + $inner.Length + $after.Length)
+                [Array]::Copy($before, 0, $overlay, 0, $before.Length)
+                [Array]::Copy($inner, 0, $overlay, $before.Length, $inner.Length)
+                [Array]::Copy($after, 0, $overlay, $before.Length + $inner.Length, $after.Length)
+                New-TestPE -Path $Path -Overlay $overlay
+            }
+        }
+        It 'finds a complete copy of one file inside another, wherever it sits' {
+            $dir = New-Workspace
+            $inner = Join-Path $dir 'inner.bin'; New-TestOriginalProgram -Path $inner -Seed 41 -OverlaySize 30000
+            $outer = Join-Path $dir 'outer.bin'; New-UnmarkedWrapper -Path $outer -InnerPath $inner
+            $expected = 0x400 + 0x200 + 7000
+            Find-EmbeddedCopy -ContainerPath $outer -InnerPath $inner | Should -Be $expected
+            # tiny chunks force the copy to straddle many chunk boundaries
+            foreach ($chunk in 600, 1024, 4096, 7001) { Find-EmbeddedCopy -ContainerPath $outer -InnerPath $inner -ChunkSize $chunk | Should -Be $expected }
+        }
+        It 'does not report a copy that is incomplete or altered' {
+            $dir = New-Workspace
+            $inner = Join-Path $dir 'inner.bin'; New-TestOriginalProgram -Path $inner -Seed 42 -OverlaySize 30000
+            $outer = Join-Path $dir 'outer.bin'; New-UnmarkedWrapper -Path $outer -InnerPath $inner
+            $bytes = [System.IO.File]::ReadAllBytes($outer)
+            $changed = Join-Path $dir 'changed.bin'; $copy = [byte[]]$bytes.Clone(); $copy[0x600 + 7000 + 20000] = [byte]($copy[0x600 + 7000 + 20000] -bxor 0xFF)
+            [System.IO.File]::WriteAllBytes($changed, $copy)
+            $cut = Join-Path $dir 'cut.bin'; [System.IO.File]::WriteAllBytes($cut, [byte[]]$bytes[0..($bytes.Length - 2000)])
+            Find-EmbeddedCopy -ContainerPath $changed -InnerPath $inner | Should -Be -1
+            Find-EmbeddedCopy -ContainerPath $cut -InnerPath $inner | Should -Be -1
+            Find-EmbeddedCopy -ContainerPath $inner -InnerPath $inner | Should -Be -1
+            Find-EmbeddedCopy -ContainerPath $inner -InnerPath $outer | Should -Be -1
+            Find-EmbeddedCopy -ContainerPath (Join-Path $dir 'missing.bin') -InnerPath $inner | Should -Be -1
+        }
+        It 'replaces the wrapper with the hidden original when -Fix is on' {
+            $root = New-Workspace -Fix
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 43 -OverlaySize 20000
+            $cache = Join-Path $root '._cache_Program.exe'; Copy-Item $orig $cache
+            $program = Join-Path $root 'Program.exe'; New-UnmarkedWrapper -Path $program -InnerPath $orig
+            $wrapperHash = Get-Hash $program
+            (Get-FileVerdict -LiteralPath $program).Verdict | Should -Be 'Clean'
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $program) | Should -Be (Get-Hash $orig)
+            Test-Path $cache | Should -BeFalse
+            $script:Stats.ERROR | Should -Be 0
+            @($script:Findings | Where-Object { $_.Category -like 'Infected program (wrapper*' }).Count | Should -Be 1
+            # and the wrapper is in quarantine, recoverable
+            Invoke-Undo -SessionDir $script:Session.Dir
+            (Get-Hash $program) | Should -Be $wrapperHash
+        }
+        It 'only reports it in scan mode' {
+            $root = New-Workspace
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 44 -OverlaySize 20000
+            $cache = Join-Path $root '._cache_Program.exe'; Copy-Item $orig $cache
+            $program = Join-Path $root 'Program.exe'; New-UnmarkedWrapper -Path $program -InnerPath $orig
+            $before = Get-Hash $program
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $program) | Should -Be $before
+            Test-Path $cache | Should -BeTrue
+            (Get-FindingCount MALWARE) | Should -Be 1
+            @($script:LogLines | Where-Object { $_ -match 'Would restore' }).Count | Should -Be 1
+        }
+        It 'leaves a program alone when it merely differs from the hidden file' {
+            $root = New-Workspace -Fix
+            $cache = Join-Path $root '._cache_Program.exe'; New-TestOriginalProgram -Path $cache -Seed 45 -OverlaySize 20000
+            $program = Join-Path $root 'Program.exe'; New-TestOriginalProgram -Path $program -Seed 46 -OverlaySize 60000
+            $before = Get-Hash $program
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $program) | Should -Be $before
+            Test-Path $cache | Should -BeTrue
+            (Get-FindingCount MALWARE) | Should -Be 0
+            (Get-FindingCount REVIEW) | Should -Be 1
+            $script:Findings[0].Detail | Should -Match 'does not contain the hidden copy'
+        }
+        It 'is explained by -Diagnose' {
+            $root = New-Workspace
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 47 -OverlaySize 20000
+            Copy-Item $orig (Join-Path $root '._cache_Program.exe')
+            $program = Join-Path $root 'Program.exe'; New-UnmarkedWrapper -Path $program -InnerPath $orig
+            (Get-ProgramDiagnosis -LiteralPath $program) -join "`n" | Should -Match 'PROBLEM: this file contains a complete copy of the hidden file'
+        }
     }
 
     It 'can be pointed at a single file' {

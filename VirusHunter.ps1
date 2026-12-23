@@ -976,8 +976,25 @@ function Get-FileVerdict {
                 }
                 return $v
             }
+            # EXERESX but no EXEVSNX: seen when the worm's own body is packed, so
+            # its internal markers are hidden while the original it wrapped is
+            # still stored in plain view. A whole program inside a resource of
+            # that name is the wrapper's signature either way.
+            $p = $rc[$script:XredPayloadResource]
+            $ok = ($p.Offset -ge 0 -and $p.Size -ge 64 -and ($p.Offset + $p.Size) -le $pe.FileLength)
+            if ($ok) {
+                $head = Read-FileSpan $fs $p.Offset 2
+                $ok = ($null -ne $head -and $head[0] -eq 0x4D -and $head[1] -eq 0x5A)
+            }
+            if ($ok) {
+                $v.Verdict = 'XredInfected'
+                $v.PayloadOffset = $p.Offset
+                $v.PayloadSize = $p.Size
+                $v.Detail = "original program ($(Format-Size $p.Size)) is embedded and can be extracted (variant without the usual version marker)"
+                return $v
+            }
             $v.Verdict = 'XredSuspect'
-            $v.Detail = 'carries an EXERESX resource without the Xred version marker'
+            $v.Detail = 'carries an EXERESX resource that does not hold a program'
             return $v
         }
 
@@ -1900,6 +1917,92 @@ function Reset-ScanCounters {
 }
 Reset-ScanCounters
 
+function Get-StreamRangeSha256 {
+    # SHA-256 of $Size bytes starting at $Offset of an open stream.
+    param([System.IO.Stream]$Stream, [long]$Offset, [long]$Size)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $null = $Stream.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+        $buf = New-Object byte[] (1024 * 1024)
+        $left = $Size
+        while ($left -gt 0) {
+            $want = [int][Math]::Min([long]$buf.Length, $left)
+            $n = $Stream.Read($buf, 0, $want)
+            if ($n -le 0) { return '' }
+            $null = $sha.TransformBlock($buf, 0, $n, $null, 0)
+            $left -= $n
+        }
+        $null = $sha.TransformFinalBlock($buf, 0, 0)
+        return ([System.BitConverter]::ToString($sha.Hash) -replace '-', '')
+    }
+    finally { $sha.Dispose() }
+}
+
+function Find-EmbeddedCopy {
+    <#
+        Looks for a complete, byte-for-byte copy of one file inside another.
+        Returns the position of the copy inside -ContainerPath, or -1.
+
+        This is what identifies a wrapper no matter how it is built: to be able
+        to start your program, the infected file has to carry all of it.
+    #>
+    param(
+        [Parameter(Mandatory = $true)] [string]$ContainerPath,
+        [Parameter(Mandatory = $true)] [string]$InnerPath,
+        [int]$ChunkSize = 4194304
+    )
+    $needleLength = 512
+    $container = $null; $inner = $null
+    try {
+        $inner = Open-ReadStream $InnerPath
+        $container = Open-ReadStream $ContainerPath
+        $innerLength = [long]$inner.Length
+        if ($innerLength -lt $needleLength -or $container.Length -le $innerLength) { return [long]-1 }
+        $needleBytes = Read-FileSpan $inner 0 $needleLength
+        if ($null -eq $needleBytes) { return [long]-1 }
+        $needle = $script:Latin1.GetString($needleBytes)
+        $innerHash = Get-StreamRangeSha256 $inner 0 $innerLength
+        if (-not $innerHash) { return [long]-1 }
+
+        $lastStart = [long]$container.Length - $innerLength
+        $buf = New-Object byte[] ($ChunkSize + $needleLength)
+        $position = [long]0
+        $verified = 0
+        while ($position -le $lastStart) {
+            $null = $container.Seek($position, [System.IO.SeekOrigin]::Begin)
+            $read = 0
+            while ($read -lt $buf.Length) {
+                $n = $container.Read($buf, $read, $buf.Length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+            if ($read -lt $needleLength) { break }
+            $text = $script:Latin1.GetString($buf, 0, $read)
+            $from = 0
+            while ($true) {
+                $hit = $text.IndexOf($needle, $from, [System.StringComparison]::Ordinal)
+                if ($hit -lt 0) { break }
+                $at = $position + $hit
+                if ($at -le $lastStart) {
+                    $verified++
+                    if ((Get-StreamRangeSha256 $container $at $innerLength) -eq $innerHash) { return [long]$at }
+                    if ($verified -ge 16) { return [long]-1 }
+                }
+                $from = $hit + 1
+            }
+            # step by ChunkSize; the extra needle-length bytes read above make
+            # sure a match that straddles two chunks is still seen
+            $position += $ChunkSize
+        }
+        return [long]-1
+    }
+    catch { return [long]-1 }
+    finally {
+        if ($container) { $container.Dispose() }
+        if ($inner) { $inner.Dispose() }
+    }
+}
+
 function Remove-RedundantCache {
     # After a program has been restored, its hidden "._cache_" twin is just a
     # duplicate. Remove it when it is byte-identical; otherwise leave it.
@@ -1909,7 +2012,9 @@ function Remove-RedundantCache {
     if (-not (Test-VHPath $cache -Leaf)) { return }
     try {
         if ((Get-FileSha256 $cache) -ne (Get-FileSha256 $ProgramPath)) {
-            Add-Finding -Severity REVIEW -Category 'Hidden copy differs from the program' -Item $cache -Detail 'left in place; compare it with the program next to it'
+            $programSize = (New-Object System.IO.FileInfo($ProgramPath)).Length
+            $cacheSize = (New-Object System.IO.FileInfo($cache)).Length
+            Add-Finding -Severity REVIEW -Category 'Hidden copy differs from the program' -Item $cache -Detail "both left in place. Program: $(Format-Size $programSize), $(Get-SignatureSummary $ProgramPath). Hidden copy: $(Format-Size $cacheSize), $(Get-SignatureSummary $cache). The program does not contain the hidden copy, so it could not be proven to be a wrapper"
             return
         }
         if (-not (Test-FixMode)) { Write-VHLog "Would remove the hidden duplicate: $cache" -Level WOULD; return }
@@ -2100,8 +2205,20 @@ function Invoke-CacheFileCheck {
             $replace = $true
         }
         else {
-            Remove-RedundantCache -ProgramPath $program
-            return
+            # The program looks ordinary. If it carries a complete copy of the
+            # hidden original inside it, it is a wrapper all the same - one
+            # built in a way the resource markers did not reveal.
+            $at = Find-EmbeddedCopy -ContainerPath $program -InnerPath $CachePath
+            if ($at -lt 0) {
+                Remove-RedundantCache -ProgramPath $program
+                return
+            }
+            $script:Scan.Infected++
+            Add-Finding -Severity MALWARE -Category 'Infected program (wrapper around its hidden original)' -Item $program -Detail "contains a complete copy of $(Split-Path -Leaf $CachePath) at byte $at - it is a wrapper around your real program, of a kind the usual Xred markers did not identify ($($pv.Verdict))"
+            if (Test-FixMode) {
+                if (-not (Move-ToQuarantine -LiteralPath $program -Reason 'wrapper around its hidden original (identified by containing a full copy of it)')) { return }
+            }
+            $replace = $true
         }
     }
     if (-not $replace) { return }
@@ -3229,6 +3346,12 @@ function Get-ProgramDiagnosis {
         'AntivirusBlocked'    { $lines.Add('PROBLEM: your antivirus detects this file and blocks every attempt to open it.') }
         'Unreadable'          { $lines.Add("PROBLEM: the file cannot be opened - $($v.Detail)") }
         default               { $lines.Add("Note: $($v.Verdict) - $($v.Detail)") }
+    }
+    $twin = Join-VHPath (Split-Path -Parent $LiteralPath) ($script:XredCachePrefix + (Split-Path -Leaf $LiteralPath))
+    if (Test-VHPath $twin -Leaf) {
+        $at = Find-EmbeddedCopy -ContainerPath $LiteralPath -InnerPath $twin
+        if ($at -ge 0) { $lines.Add("PROBLEM: this file contains a complete copy of the hidden file beside it ($(Split-Path -Leaf $twin)). It is an infected wrapper; the hidden file is your real program. Run this tool with -Fix on this folder.") }
+        else { $lines.Add("Note: a hidden file with the same name exists beside it ($(Split-Path -Leaf $twin)), $(Format-Size (New-Object System.IO.FileInfo($twin)).Length).") }
     }
     if ($v.PE -and $v.PE.IsPE) {
         $arch = switch ($v.PE.Machine) { 0x14C { '32-bit (x86)' } 0x8664 { '64-bit (x64)' } 0xAA64 { 'ARM64' } 0x1C4 { 'ARM (32-bit)' } default { 'unknown CPU type 0x{0:X}' -f $v.PE.Machine } }
