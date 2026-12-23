@@ -33,6 +33,10 @@
         * Suspicious autostart entries, scheduled tasks, services and WMI
           consumers, Winlogon / AppInit values, Defender policies and exclusions,
           software-restriction rules, proxy settings.
+      Archives (.zip / .rar / .7z) - reported, never changed
+        * Archives packed from an infected folder: they contain a program next
+          to its hidden "._cache_" original, and re-infect the PC every time
+          they are extracted and run.
       Also
         * hosts-file entries that block antivirus / Windows Update.
         * Office macro-security values the worm lowers, XLSTART droppers.
@@ -51,6 +55,11 @@
 
 .PARAMETER IncludeDll
     Also inspect .dll files (slower; only useful for the Ramnit check).
+
+.PARAMETER SkipArchives
+    Do not look inside .zip / .rar / .7z archives. By default every archive is
+    listed (never extracted, never changed) and reported when it was packed
+    from an infected folder. Reading .rar and .7z needs 7-Zip or WinRAR.
 
 .PARAMETER SkipFileScan
     Run the system checks only.
@@ -104,6 +113,7 @@ param(
     [Parameter(ParameterSetName = 'Scan')] [string[]]$Path,
     [Parameter(ParameterSetName = 'Scan')] [switch]$Quick,
     [Parameter(ParameterSetName = 'Scan')] [switch]$IncludeDll,
+    [Parameter(ParameterSetName = 'Scan')] [switch]$SkipArchives,
     [Parameter(ParameterSetName = 'Scan')] [switch]$SkipFileScan,
     [Parameter(ParameterSetName = 'Scan')] [switch]$SkipSystemChecks,
     [Parameter(ParameterSetName = 'Scan')] [switch]$NoRestorePoint,
@@ -188,6 +198,9 @@ $script:Quiet     = $false
 $script:VerdictCache = @{}
 $script:RegHook   = $null
 $script:VerdictHook = $null
+$script:ArchiveListHook = $null
+$script:ArchiveTool = $null
+$script:ArchiveToolSearched = $false
 $script:ComShell  = $null
 $script:NativeType = $null
 $script:AvBlocked = 0
@@ -327,7 +340,7 @@ function Get-HtmlReport {
     # Builds the human-readable report: findings grouped by kind, then the log.
     param([string]$Mode)
     $groups = @(
-        @{ Key = 'MALWARE';  Title = 'Confirmed malware';        Help = 'Proven by the contents of the file or entry. Removed or repaired by -Fix.' },
+        @{ Key = 'MALWARE';  Title = 'Confirmed malware';        Help = 'Proven by the contents of the file or entry. Removed or repaired by -Fix - except archives, which are only reported.' },
         @{ Key = 'BLOCKER';  Title = 'Stops programs starting';  Help = 'Repaired by -Fix where possible.' },
         @{ Key = 'WEAKENED'; Title = 'Security setting lowered'; Help = 'Reset by -Fix.' },
         @{ Key = 'DAMAGED';  Title = 'Damaged programs';         Help = 'No tool can repair these. Reinstall or download them again.' },
@@ -1882,6 +1895,7 @@ function Reset-ScanCounters {
         Folders = 0; Programs = 0; Workbooks = 0; Infected = 0; Repaired = 0
         RestoredFromCache = 0; WorkbooksRepaired = 0; Unreadable = 0; Legacy = 0
         CloudOnly = 0; DeniedFolders = 0
+        Archives = 0; ArchiveCarriers = 0; ArchivesUnreadable = 0; ArchivesNoTool = 0
     }
 }
 Reset-ScanCounters
@@ -2169,6 +2183,182 @@ function Invoke-DropperFileCheck {
     }
 }
 
+# ----------------------------------------------------------------------------
+# Archives (.zip / .rar / .7z): listed, never extracted, never changed
+# ----------------------------------------------------------------------------
+
+function Find-ArchiveTool {
+    # Locates a program that can list .rar / .7z archives: 7-Zip, then WinRAR's
+    # command-line tools, then the tar that ships with Windows. Returns
+    # @{ Kind; Path } or $null. The answer is remembered for the run.
+    if ($script:ArchiveToolSearched) { return $script:ArchiveTool }
+    $script:ArchiveToolSearched = $true
+    $script:ArchiveTool = $null
+    $pf = [string]$env:ProgramFiles
+    $pf86 = [string]${env:ProgramFiles(x86)}
+    $candidates = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($base in @($pf, $pf86)) {
+        if (-not $base) { continue }
+        $candidates.Add(@{ Kind = '7z'; Path = (Join-VHPath $base '7-Zip\7z.exe') })
+    }
+    foreach ($name in @('7z.exe', '7z', '7za.exe', '7za')) { $candidates.Add(@{ Kind = '7z'; Path = $name; Lookup = $true }) }
+    foreach ($base in @($pf, $pf86)) {
+        if (-not $base) { continue }
+        $candidates.Add(@{ Kind = 'unrar'; Path = (Join-VHPath $base 'WinRAR\UnRAR.exe') })
+        $candidates.Add(@{ Kind = 'unrar'; Path = (Join-VHPath $base 'WinRAR\Rar.exe') })
+    }
+    foreach ($name in @('UnRAR.exe', 'unrar', 'Rar.exe')) { $candidates.Add(@{ Kind = 'unrar'; Path = $name; Lookup = $true }) }
+    if ($script:OnWindows) { $candidates.Add(@{ Kind = 'tar'; Path = (Join-VHPath (Get-WindowsDirectory) 'System32\tar.exe') }) }
+
+    foreach ($c in $candidates) {
+        if ($c.ContainsKey('Lookup')) {
+            $cmd = Get-Command -Name $c.Path -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $script:ArchiveTool = @{ Kind = $c.Kind; Path = $cmd.Source }; break }
+        }
+        elseif (Test-VHPath $c.Path -Leaf) { $script:ArchiveTool = @{ Kind = $c.Kind; Path = $c.Path }; break }
+    }
+    return $script:ArchiveTool
+}
+
+function Get-ArchiveEntryName {
+    <#
+        Lists the file names stored in an archive without extracting anything.
+        Returns @{ Status; Names }. Status is 'Ok', 'NoTool' (a .rar / .7z and
+        neither 7-Zip nor WinRAR is installed) or 'Unreadable' (damaged,
+        password-protected listing, or a format the tool cannot read).
+    #>
+    param([Parameter(Mandatory = $true)] [string]$LiteralPath)
+    $result = @{ Status = 'Unreadable'; Names = @() }
+    if ($script:ArchiveListHook) {
+        $forced = & $script:ArchiveListHook $LiteralPath
+        if ($null -ne $forced) { return $forced }
+    }
+    $ext = Get-VHExtension $LiteralPath
+    if ($ext -eq '.zip') {
+        Initialize-ZipSupport
+        $zip = $null
+        try {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($LiteralPath)
+            $result.Names = @($zip.Entries | ForEach-Object { $_.FullName })
+            $result.Status = 'Ok'
+        }
+        catch { $result.Status = 'Unreadable' }
+        finally { if ($zip) { $zip.Dispose() } }
+        return $result
+    }
+
+    $tool = Find-ArchiveTool
+    if (-not $tool) { $result.Status = 'NoTool'; return $result }
+    try {
+        $lines = @()
+        # Empty input and "-p-" make the tools give up on a password-protected
+        # archive instead of waiting for someone to type a password.
+        if ($tool.Kind -eq '7z') {
+            $lines = @($null | & $tool.Path l -slt -p- -- $LiteralPath 2>$null)
+            if ($LASTEXITCODE -ne 0) { return $result }
+            $names = New-Object System.Collections.Generic.List[string]
+            $inList = $false
+            foreach ($line in $lines) {
+                $text = [string]$line
+                if (-not $inList) { if ($text -eq '----------') { $inList = $true }; continue }
+                if ($text.StartsWith('Path = ')) { $names.Add($text.Substring(7)) }
+            }
+            $result.Names = $names.ToArray()
+        }
+        elseif ($tool.Kind -eq 'unrar') {
+            # WinRAR's command-line tools read rar only.
+            if ($ext -ne '.rar') { $result.Status = 'NoTool'; return $result }
+            $lines = @($null | & $tool.Path lb -p- -- $LiteralPath 2>$null)
+            if ($LASTEXITCODE -ne 0) { return $result }
+            $result.Names = @($lines | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+            # UnRAR reports success with no names for a file that is not a rar.
+            if ($result.Names.Count -eq 0) { return $result }
+        }
+        else {
+            $lines = @($null | & $tool.Path -tf $LiteralPath 2>$null)
+            if ($LASTEXITCODE -ne 0) { return $result }
+            $result.Names = @($lines | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+            if ($result.Names.Count -eq 0) { return $result }
+        }
+        $result.Status = 'Ok'
+        return $result
+    }
+    catch { return $result }
+}
+
+function Get-ArchiveAssessment {
+    <#
+        Decides, from the names inside an archive, whether it was packed from a
+        folder Xred had infected. Pure logic; never touches the disk.
+          Carrier   - holds a program AND its hidden "._cache_" original (the
+                      named program is the worm's wrapper), or the worm's
+                      "~$cache1" dropper
+          CacheOnly - holds a "._cache_" original with no program of that name
+          Clean     - neither
+        Returns @{ Level; Pairs; Orphans; Droppers }.
+    #>
+    param([string[]]$Names)
+    $a = @{ Level = 'Clean'; Pairs = @(); Orphans = @(); Droppers = @() }
+    if (-not $Names -or $Names.Count -eq 0) { return $a }
+    $all = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $clean = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $Names) {
+        if ([string]::IsNullOrWhiteSpace($n)) { continue }
+        $norm = $n.Replace('\', '/').TrimEnd('/')
+        # macOS stores a "._name" companion for every file; those are not ours.
+        if ($norm -match '(?i)(^|/)__MACOSX/') { continue }
+        $null = $all.Add($norm)
+        $clean.Add($norm)
+    }
+    $pairs = New-Object System.Collections.Generic.List[string]
+    $orphans = New-Object System.Collections.Generic.List[string]
+    $droppers = New-Object System.Collections.Generic.List[string]
+    foreach ($norm in $clean) {
+        $slash = $norm.LastIndexOf('/')
+        $dir = if ($slash -ge 0) { $norm.Substring(0, $slash + 1) } else { '' }
+        $leaf = if ($slash -ge 0) { $norm.Substring($slash + 1) } else { $norm }
+        if ($leaf -ieq $script:XredWorkbookDropper) { $droppers.Add($norm); continue }
+        # needs a real name between the prefix and ".exe"
+        if ($leaf.Length -le ($script:XredCachePrefix.Length + 4)) { continue }
+        if (-not $leaf.StartsWith($script:XredCachePrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $leaf.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $twin = $dir + $leaf.Substring($script:XredCachePrefix.Length)
+        if ($all.Contains($twin)) { $pairs.Add($twin) } else { $orphans.Add($norm) }
+    }
+    $a.Pairs = $pairs.ToArray()
+    $a.Orphans = $orphans.ToArray()
+    $a.Droppers = $droppers.ToArray()
+    if ($pairs.Count -gt 0 -or $droppers.Count -gt 0) { $a.Level = 'Carrier' }
+    elseif ($orphans.Count -gt 0) { $a.Level = 'CacheOnly' }
+    return $a
+}
+
+function Invoke-ArchiveFileCheck {
+    # Reports an archive that will bring the infection back when it is
+    # extracted. Archives are never modified, with or without -Fix.
+    param([Parameter(Mandatory = $true)] [string]$LiteralPath)
+    $script:Scan.Archives++
+    $listing = Get-ArchiveEntryName -LiteralPath $LiteralPath
+    if ($listing.Status -eq 'NoTool') { $script:Scan.ArchivesNoTool++; return }
+    if ($listing.Status -ne 'Ok') { $script:Scan.ArchivesUnreadable++; return }
+    $a = Get-ArchiveAssessment -Names $listing.Names
+    if ($a.Level -eq 'Carrier') {
+        $script:Scan.ArchiveCarriers++
+        $parts = New-Object System.Collections.Generic.List[string]
+        if ($a.Pairs.Count -gt 0) {
+            $shown = @($a.Pairs | Select-Object -First 3) -join ', '
+            $more = if ($a.Pairs.Count -gt 3) { " and $($a.Pairs.Count - 3) more" } else { '' }
+            $parts.Add("$($a.Pairs.Count) program(s) stored together with their hidden originals: $shown$more")
+        }
+        if ($a.Droppers.Count -gt 0) { $parts.Add("the worm's workbook dropper ($($a.Droppers[0]))") }
+        $detail = "packed from an infected folder - contains $($parts -join '; '). The named programs are the worm's wrappers. Extract it, run this tool with -Fix on that folder BEFORE opening anything, then re-pack it and delete this archive"
+        Add-Finding -Severity MALWARE -Category 'Archive carries the Xred infection' -Item $LiteralPath -Detail $detail
+    }
+    elseif ($a.Level -eq 'CacheOnly') {
+        Add-Finding -Severity REVIEW -Category 'Archive contains hidden "._cache_" originals' -Item $LiteralPath -Detail "$($a.Orphans.Count) hidden original(s) with no program of the same name beside them (for example $($a.Orphans[0])). The folder it was packed from had been infected; the programs in it will need renaming after extraction"
+    }
+}
+
 function Invoke-FileScan {
     <#
         Walks the given folders looking for infected or damaged programs,
@@ -2179,7 +2369,8 @@ function Invoke-FileScan {
     param(
         [Parameter(Mandatory = $true)] [string[]]$Roots,
         [string[]]$SkipDirectories = @(),
-        [bool]$IncludeDll = $false
+        [bool]$IncludeDll = $false,
+        [bool]$IncludeArchives = $true
     )
     $skip = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($s in $SkipDirectories) { if ($s) { $null = $skip.Add($s.TrimEnd('\', '/')) } }
@@ -2198,6 +2389,7 @@ function Invoke-FileScan {
             $leaf = Split-Path -Leaf $root
             if ($leaf.StartsWith($script:XredCachePrefix, [System.StringComparison]::OrdinalIgnoreCase)) { Invoke-CacheFileCheck -CachePath $root }
             elseif ($ext -eq '.xlsm') { Invoke-WorkbookFileCheck -LiteralPath $root }
+            elseif ($ext -eq '.zip' -or $ext -eq '.rar' -or $ext -eq '.7z') { Invoke-ArchiveFileCheck -LiteralPath $root }
             elseif ($leaf -ieq $script:XredWorkbookDropper) { Invoke-DropperFileCheck -LiteralPath $root }
             else { Invoke-ProgramFileCheck -LiteralPath $root }
             continue
@@ -2214,7 +2406,7 @@ function Invoke-FileScan {
         if (($now - $lastProgress).TotalMilliseconds -gt 700) {
             $lastProgress = $now
             if (-not $script:Quiet) {
-                Write-Progress -Activity 'Scanning files' -Status ("{0} folders, {1} programs checked, {2} infected" -f $script:Scan.Folders, $script:Scan.Programs, $script:Scan.Infected) -CurrentOperation $dir
+                Write-Progress -Activity 'Scanning files' -Status ("{0} folders, {1} programs and {2} archives checked, {3} infected" -f $script:Scan.Folders, $script:Scan.Programs, $script:Scan.Archives, ($script:Scan.Infected + $script:Scan.ArchiveCarriers)) -CurrentOperation $dir
             }
         }
         $infos = $null
@@ -2236,7 +2428,10 @@ function Invoke-FileScan {
             $isProgram = ($ext -eq '.exe' -or ($IncludeDll -and $ext -eq '.dll'))
             $isWorkbook = ($ext -eq '.xlsm')
             $isDropper = ($name -ieq $script:XredWorkbookDropper)
-            if (-not ($isProgram -or $isWorkbook -or $isDropper)) { continue }
+            # Later volumes of a multi-part rar repeat the first one's listing.
+            $isArchive = ($IncludeArchives -and ($ext -eq '.zip' -or $ext -eq '.rar' -or $ext -eq '.7z') -and
+                          ($name -notmatch '(?i)\.part0*([2-9]|[1-9]\d+)\.rar$'))
+            if (-not ($isProgram -or $isWorkbook -or $isDropper -or $isArchive)) { continue }
             if (($attr -band $reparse) -ne 0) { continue }
             if (([int]$attr -band $cloudMask) -ne 0) { $script:Scan.CloudOnly++; continue }
             try {
@@ -2245,6 +2440,7 @@ function Invoke-FileScan {
                     else { Invoke-ProgramFileCheck -LiteralPath $fi.FullName }
                 }
                 elseif ($isWorkbook) { Invoke-WorkbookFileCheck -LiteralPath $fi.FullName }
+                elseif ($isArchive) { Invoke-ArchiveFileCheck -LiteralPath $fi.FullName }
                 else { Invoke-DropperFileCheck -LiteralPath $fi.FullName }
             }
             catch { Write-VHLog "Unexpected error on '$($fi.FullName)': $($_.Exception.Message)" -Level ERROR }
@@ -3175,7 +3371,10 @@ function Write-Summary {
     $s = $script:Stats
     Write-VHLog 'Summary' -Level HEAD
     if ($script:Scan.Programs -gt 0 -or $script:Scan.Folders -gt 0) {
-        Write-VHLog ("Scanned {0} folders: {1} programs, {2} macro workbooks." -f $script:Scan.Folders, $script:Scan.Programs, $script:Scan.Workbooks) -Level INFO
+        Write-VHLog ("Scanned {0} folders: {1} programs, {2} macro workbooks, {3} archives." -f $script:Scan.Folders, $script:Scan.Programs, $script:Scan.Workbooks, $script:Scan.Archives) -Level INFO
+        if ($script:Scan.ArchiveCarriers -gt 0) { Write-VHLog "$($script:Scan.ArchiveCarriers) archive(s) carry the infection. They are never changed by this tool: extract, repair the folder with -Fix, re-pack, and delete the old archive." -Level INFO }
+        if ($script:Scan.ArchivesNoTool -gt 0) { Write-VHLog "$($script:Scan.ArchivesNoTool) .rar / .7z archive(s) were NOT checked: install 7-Zip (or WinRAR) and scan again to check them." -Level INFO }
+        if ($script:Scan.ArchivesUnreadable -gt 0) { Write-VHLog "$($script:Scan.ArchivesUnreadable) archive(s) could not be listed (damaged, password-protected or an unsupported format)." -Level INFO }
         if ($script:Scan.DeniedFolders -gt 0) { Write-VHLog "$($script:Scan.DeniedFolders) folder(s) could not be opened (no permission)." -Level INFO }
         if ($script:Scan.Unreadable -gt 0) { Write-VHLog "$($script:Scan.Unreadable) program file(s) could not be opened (in use or no permission)." -Level INFO }
         if ($script:Scan.CloudOnly -gt 0) { Write-VHLog "$($script:Scan.CloudOnly) cloud-only file(s) skipped (not downloaded to this PC)." -Level INFO }
@@ -3222,6 +3421,7 @@ function Invoke-VirusHunter {
         [string[]]$ScanRoots,
         [bool]$QuickScan = $false,
         [bool]$ScanDll = $false,
+        [bool]$NoArchives = $false,
         [bool]$NoFileScan = $false,
         [bool]$NoSystemChecks = $false,
         [bool]$NoCheckpoint = $false,
@@ -3229,6 +3429,7 @@ function Invoke-VirusHunter {
     )
     Reset-VirusHunterState
     Reset-ScanCounters
+    $script:ArchiveToolSearched = $false
     $null = Initialize-Session -Root $SessionRoot -FixMode $FixMode
 
     if (-not $script:Quiet) {
@@ -3279,7 +3480,10 @@ function Invoke-VirusHunter {
             Write-VHLog "Scanning: $($roots -join ', ')" -Level INFO
             $before = $script:Findings.Count
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
-            try { Invoke-FileScan -Roots $roots -SkipDirectories $skip -IncludeDll $ScanDll }
+            if (-not $NoArchives -and -not (Find-ArchiveTool)) {
+                Write-VHLog 'Neither 7-Zip nor WinRAR was found, so only .zip archives can be checked (.rar and .7z will be counted but not opened).' -Level INFO
+            }
+            try { Invoke-FileScan -Roots $roots -SkipDirectories $skip -IncludeDll $ScanDll -IncludeArchives (-not $NoArchives) }
             catch { Write-VHLog "The file scan stopped early: $($_.Exception.Message)" -Level ERROR }
             $watch.Stop()
             Write-VHLog ("File scan took {0:N0} seconds." -f $watch.Elapsed.TotalSeconds) -Level INFO
@@ -3381,7 +3585,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     $sessionRoot = Resolve-WorkDir -Preferred $WorkDir
     $scanPaths = @(Expand-PathArgument $Path)
-    $result = @(Invoke-VirusHunter -FixMode ([bool]$Fix) -ScanRoots $scanPaths -QuickScan ([bool]$Quick) -ScanDll ([bool]$IncludeDll) `
+    $result = @(Invoke-VirusHunter -FixMode ([bool]$Fix) -ScanRoots $scanPaths -QuickScan ([bool]$Quick) -ScanDll ([bool]$IncludeDll) -NoArchives ([bool]$SkipArchives) `
             -NoFileScan ([bool]$SkipFileScan) -NoSystemChecks ([bool]$SkipSystemChecks) -NoCheckpoint ([bool]$NoRestorePoint) -SessionRoot $sessionRoot)
     $exitCode = [int]$result[-1]
     exit $exitCode

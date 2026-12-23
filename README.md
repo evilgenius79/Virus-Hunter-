@@ -83,6 +83,7 @@ whole file as the worm. Two things follow:
 | **Blocked program has a hidden good copy** (antivirus will not let the infected file be read, but its `._cache_` original is beside it) | Removes the blocked file and renames the hidden original back |
 | **The worm itself** - `Synaptics.exe`, `~$cache1`, its folders, its startup entries, its running processes | Ends the process, quarantines the files, removes the entries |
 | **Xred-infected workbook** (`.xlsm`) | Saves a macro-free `.xlsx` (sheets un-hidden), quarantines the `.xlsm` |
+| **Archive carries the Xred infection** (a `.zip` / `.rar` / `.7z` packed from an infected folder: it holds a program next to its hidden `._cache_` original) | Reported only - archives are never changed. Extract, run `-Fix` on the folder before opening anything, re-pack, delete the old archive |
 | **Neshta / Ramnit infected files** | Reported only - use an antivirus that disinfects them. The Neshta body `svchost.com` is quarantined |
 | **Broken `.exe` / `.bat` / `.cmd` / `.com` start command** (for example Neshta's `svchost.com` hook) | Resets to the Windows default, removes per-user overrides |
 | **Programs blocked by a dead "debugger" entry** (Image File Execution Options) | Removes the entry |
@@ -107,6 +108,7 @@ fingerprint driver is left alone.
 | `-Path <folders>` | Scan these folders or drives instead of every drive. Several: `-Path "D:,E:\Installers"`. |
 | `-Quick` | Scan only `C:\Users` and removable drives. |
 | `-IncludeDll` | Also inspect `.dll` files (slower; only helps the Ramnit check). |
+| `-SkipArchives` | Do not look inside `.zip` / `.rar` / `.7z` archives. |
 | `-SkipFileScan` | System checks only. |
 | `-SkipSystemChecks` | File scan only. |
 | `-NoRestorePoint` | With `-Fix`: do not create a System Restore point first. |
@@ -129,6 +131,13 @@ placeholder) files so nothing is downloaded.
 
 ## Known limitations
 
+- **Archives are checked by the names inside them, not by content.** An archive
+  is reported when it holds a program together with its hidden `._cache_`
+  original - proof it was packed from an infected folder. An infected program
+  that was never run before packing has no such twin and is not seen until the
+  archive is extracted and the folder scanned. Reading `.rar` and `.7z` needs
+  7-Zip or WinRAR installed (`.zip` needs nothing); password-protected and
+  damaged archives are counted as not checked.
 - **A focused repair tool, not an antivirus.** It recognises Xred by content and
   Neshta / Ramnit by their well-known markers. Anything else is out of scope.
 - **Only the wrapper is removed.** The program that comes back is whatever Xred

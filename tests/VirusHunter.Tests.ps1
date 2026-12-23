@@ -17,6 +17,8 @@ BeforeAll {
         $script:Quiet = $true
         $script:RegHook = $null
         $script:VerdictHook = $null
+        $script:ArchiveListHook = $null
+        $script:ArchiveToolSearched = $false
         $null = Initialize-Session -Root (Join-Path $dir '_session') -FixMode ([bool]$Fix)
         return $dir
     }
@@ -496,6 +498,136 @@ Describe 'Invoke-FileScan' {
         $script:Findings.Count | Should -Be 0
         Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root) -IncludeDll $true
         @($script:Findings | Where-Object { $_.Category -like 'Ramnit*' }).Count | Should -Be 1
+    }
+}
+
+Describe 'Archives' {
+    Context 'Get-ArchiveAssessment (names only)' {
+        It 'calls an archive a carrier when a program sits next to its hidden original' {
+            $a = Get-ArchiveAssessment @('App/', 'App/readme.txt', 'App/My Tool.exe', 'App/._cache_My Tool.exe', 'App/sub/other.exe')
+            $a.Level | Should -Be 'Carrier'
+            $a.Pairs | Should -Be @('App/My Tool.exe')
+        }
+        It 'understands Windows-style names and ignores letter case' {
+            $a = Get-ArchiveAssessment @('Suite\Bin\SETUP.EXE', 'Suite\Bin\._CACHE_setup.exe', 'Suite\Bin\two.exe', 'Suite\Bin\._cache_two.exe')
+            $a.Level | Should -Be 'Carrier'
+            $a.Pairs.Count | Should -Be 2
+        }
+        It 'calls an archive a carrier when it holds the workbook dropper' {
+            (Get-ArchiveAssessment @('Docs/budget.xlsm', 'Docs/~$cache1')).Level | Should -Be 'Carrier'
+        }
+        It 'reports a hidden original with no program beside it separately' {
+            $a = Get-ArchiveAssessment @('App/._cache_tool.exe', 'App/readme.txt', 'Other/tool.exe')
+            $a.Level | Should -Be 'CacheOnly'
+            $a.Orphans | Should -Be @('App/._cache_tool.exe')
+        }
+        It 'finds nothing in "<Case>"' -ForEach @(
+            @{ Case = 'an ordinary archive'; Names = @('App/tool.exe', 'App/readme.txt', 'App/cache/data.bin') }
+            @{ Case = 'macOS companion files'; Names = @('App/cache_tool.exe', '__MACOSX/App/._cache_tool.exe') }
+            @{ Case = 'a ._cache_ name that is not a program'; Names = @('App/._cache_notes.txt', 'App/notes.txt') }
+            @{ Case = 'a bare prefix'; Names = @('App/._cache_', 'App/._cache_.exe') }
+            @{ Case = 'an empty listing'; Names = @() }
+        ) {
+            (Get-ArchiveAssessment $Names).Level | Should -Be 'Clean'
+        }
+    }
+
+    Context 'zip archives (read directly)' {
+        BeforeAll {
+            function New-TestZip {
+                param([string]$Path, [string[]]$Names)
+                Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+                Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+                $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Create)
+                $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+                foreach ($n in $Names) { Add-TestZipEntry $zip $n 'x' }
+                $zip.Dispose(); $fs.Dispose()
+            }
+        }
+        It 'lists the names inside a zip' {
+            $dir = New-Workspace
+            $z = Join-Path $dir 'a.zip'; New-TestZip $z @('App/tool.exe', 'App/._cache_tool.exe')
+            $r = Get-ArchiveEntryName -LiteralPath $z
+            $r.Status | Should -Be 'Ok'
+            $r.Names | Should -Contain 'App/._cache_tool.exe'
+        }
+        It 'says so when a zip cannot be read' {
+            $dir = New-Workspace
+            $z = Join-Path $dir 'junk.zip'; [System.IO.File]::WriteAllText($z, ('not a zip ' * 50))
+            (Get-ArchiveEntryName -LiteralPath $z).Status | Should -Be 'Unreadable'
+        }
+        It 'reports carriers during a scan and never changes an archive, even with -Fix' {
+            $dir = New-Workspace -Fix
+            $bad = Join-Path $dir 'pack.zip'; New-TestZip $bad @('App/tool.exe', 'App/._cache_tool.exe', 'App/a.dll')
+            $good = Join-Path $dir 'fine.zip'; New-TestZip $good @('App/tool.exe', 'App/a.dll')
+            $orphan = Join-Path $dir 'half.zip'; New-TestZip $orphan @('App/._cache_tool.exe')
+            $junk = Join-Path $dir 'junk.zip'; [System.IO.File]::WriteAllText($junk, ('not a zip ' * 50))
+            $before = Get-Hash $bad
+            Invoke-FileScan -Roots @($dir) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $bad) | Should -Be $before
+            Test-Path $bad | Should -BeTrue
+            @($script:Findings | Where-Object { $_.Category -eq 'Archive carries the Xred infection' } | ForEach-Object { $_.Item }) | Should -Be @($bad)
+            @($script:Findings | Where-Object { $_.Severity -eq 'REVIEW' } | ForEach-Object { $_.Item }) | Should -Be @($orphan)
+            $script:Scan.Archives | Should -Be 4
+            $script:Scan.ArchiveCarriers | Should -Be 1
+            $script:Scan.ArchivesUnreadable | Should -Be 1
+            $script:Stats.FIXED | Should -Be 0
+            $script:Stats.ERROR | Should -Be 0
+        }
+        It 'skips archives when asked to' {
+            $dir = New-Workspace
+            New-TestZip (Join-Path $dir 'pack.zip') @('App/tool.exe', 'App/._cache_tool.exe')
+            Invoke-FileScan -Roots @($dir) -SkipDirectories @($script:Session.Root) -IncludeArchives $false
+            $script:Findings.Count | Should -Be 0
+            $script:Scan.Archives | Should -Be 0
+        }
+        It 'can be pointed straight at one archive' {
+            $dir = New-Workspace
+            $bad = Join-Path $dir 'pack.zip'; New-TestZip $bad @('tool.exe', '._cache_tool.exe')
+            Invoke-FileScan -Roots @($bad)
+            (Get-FindingCount MALWARE) | Should -Be 1
+        }
+    }
+
+    Context 'rar and 7z archives (listed by an external tool)' {
+        AfterEach { $script:ArchiveListHook = $null }
+        It 'counts them as unchecked when no tool is installed' {
+            $dir = New-Workspace
+            [System.IO.File]::WriteAllText((Join-Path $dir 'a.rar'), 'x'); [System.IO.File]::WriteAllText((Join-Path $dir 'b.7z'), 'x')
+            $script:ArchiveListHook = { param($p) @{ Status = 'NoTool'; Names = @() } }
+            Invoke-FileScan -Roots @($dir) -SkipDirectories @($script:Session.Root)
+            $script:Scan.ArchivesNoTool | Should -Be 2
+            $script:Findings.Count | Should -Be 0
+        }
+        It 'reports a carrier from the listing and lists only the first part of a multi-part rar' {
+            $dir = New-Workspace
+            foreach ($n in 'set.part1.rar', 'set.part2.rar', 'set.part10.rar', 'single.rar') { [System.IO.File]::WriteAllText((Join-Path $dir $n), 'x') }
+            $script:ArchiveListHook = { param($p) @{ Status = 'Ok'; Names = @('Tool\Tool.exe', 'Tool\._cache_Tool.exe') } }
+            Invoke-FileScan -Roots @($dir) -SkipDirectories @($script:Session.Root)
+            $script:Scan.Archives | Should -Be 2
+            $script:Scan.ArchiveCarriers | Should -Be 2
+        }
+        It 'lists a real 7z archive when 7-Zip is installed' {
+            $null = New-Workspace
+            $tool = Find-ArchiveTool
+            if (-not $tool -or $tool.Kind -ne '7z') { Set-ItResult -Skipped -Because '7-Zip is not installed here'; return }
+            $src = Join-Path $TestDrive ('z-' + [Guid]::NewGuid().ToString('N'))
+            $app = Join-Path $src 'App'; $null = New-Item -ItemType Directory -Path $app
+            New-TestOriginalProgram -Path (Join-Path $app '._cache_My Tool.exe')
+            New-TestXredWrapper -Path (Join-Path $app 'My Tool.exe') -OriginalPath (Join-Path $app '._cache_My Tool.exe')
+            [System.IO.File]::WriteAllText((Join-Path $app 'readme.txt'), 'hi')
+            $archive = Join-Path $TestDrive ('real-' + [Guid]::NewGuid().ToString('N') + '.7z')
+            Push-Location -LiteralPath $src
+            try { $null = & $tool.Path a $archive 'App' 2>&1 } finally { Pop-Location }
+            Test-Path -LiteralPath $archive | Should -BeTrue
+            $r = Get-ArchiveEntryName -LiteralPath $archive
+            $r.Status | Should -Be 'Ok'
+            (Get-ArchiveAssessment $r.Names).Level | Should -Be 'Carrier'
+            $locked = Join-Path $TestDrive ('locked-' + [Guid]::NewGuid().ToString('N') + '.7z')
+            Push-Location -LiteralPath $src
+            try { $null = & $tool.Path a '-pSecret' '-mhe=on' $locked 'App' 2>&1 } finally { Pop-Location }
+            (Get-ArchiveEntryName -LiteralPath $locked).Status | Should -Be 'Unreadable'
+        }
     }
 }
 
