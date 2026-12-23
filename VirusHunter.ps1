@@ -187,6 +187,7 @@ $script:Stats     = @{}
 $script:Quiet     = $false
 $script:VerdictCache = @{}
 $script:RegHook   = $null
+$script:VerdictHook = $null
 $script:ComShell  = $null
 $script:NativeType = $null
 $script:AvBlocked = 0
@@ -897,6 +898,13 @@ function Get-FileVerdict {
           Unreadable           could not be opened (locked / access denied)
     #>
     param([Parameter(Mandatory = $true)] [string]$LiteralPath)
+
+    # Tests use this to stand in for "the antivirus refused to open the file",
+    # which cannot be produced on demand.
+    if ($script:VerdictHook) {
+        $forced = & $script:VerdictHook $LiteralPath
+        if ($forced) { return (New-Verdict $LiteralPath $forced 'forced by test hook') }
+    }
 
     $fs = $null
     try { $fs = Open-ReadStream $LiteralPath }
@@ -1989,6 +1997,35 @@ function Invoke-ProgramFileCheck {
     }
 }
 
+function Remove-UnreadableFile {
+    # Frees the path of a file that cannot be read (so cannot be quarantined):
+    # delete it, or if it is locked, rename it aside for removal at restart.
+    param([string]$LiteralPath)
+    Clear-ProtectiveAttributes $LiteralPath
+    try {
+        [System.IO.File]::Delete($LiteralPath)
+        if (-not (Test-VHPath $LiteralPath -Leaf)) { return $true }
+    }
+    catch { $null = $_ }
+    $null = Stop-ProcessesByImage $LiteralPath
+    try {
+        [System.IO.File]::Delete($LiteralPath)
+        if (-not (Test-VHPath $LiteralPath -Leaf)) { return $true }
+    }
+    catch { $null = $_ }
+    try {
+        $aside = '{0}.vh-remove-{1}' -f $LiteralPath, ([Guid]::NewGuid().ToString('N').Substring(0, 6))
+        [System.IO.File]::Move($LiteralPath, $aside)
+        $null = Register-DeleteOnReboot $aside
+        Write-VHLog "Renamed the blocked file out of the way (delete it after restarting if it is still there): $aside" -Level INFO
+        return $true
+    }
+    catch {
+        Write-VHLog "Could not remove or rename '$LiteralPath': $($_.Exception.Message)" -Level ERROR
+        return $false
+    }
+}
+
 function Invoke-CacheFileCheck {
     # Handles a hidden "._cache_<name>.exe" file: the clean original Xred keeps
     # beside a program it has wrapped.
@@ -2022,8 +2059,26 @@ function Invoke-CacheFileCheck {
     }
     else {
         $pv = Get-FileVerdict -LiteralPath $program
-        if ($pv.Verdict -eq 'XredInfected') { return }
-        if ($pv.Verdict -eq 'NotPE' -or $pv.Verdict -eq 'Truncated') {
+        # In scan mode an infected program is reported (and later repaired) on
+        # its own. If it is STILL infected during a -Fix run, that repair has
+        # just failed, and the hidden original is the way to get it back.
+        if ($pv.Verdict -eq 'XredInfected' -and -not (Test-FixMode)) { return }
+        if ($pv.Verdict -eq 'AntivirusBlocked' -or $pv.Verdict -eq 'XredInfected') {
+            $why = if ($pv.Verdict -eq 'AntivirusBlocked') { 'your antivirus blocks this program (it is very likely the infected copy)' } else { 'this infected program could not be repaired from its own contents' }
+            Add-Finding -Severity BLOCKER -Category 'Blocked program has a hidden good copy' -Item $program -Detail "$why; its clean original is beside it as $(Split-Path -Leaf $CachePath)"
+            if (Test-FixMode) {
+                $freed = $false
+                if ($pv.Verdict -eq 'XredInfected') { $freed = Move-ToQuarantine -LiteralPath $program -Reason 'infected program replaced from its hidden original' }
+                if (-not $freed) {
+                    $freed = Remove-UnreadableFile $program
+                    if ($freed) { $null = Add-ManifestEntry @{ Type = 'Note'; Note = "Removed $program without a quarantine copy (it could not be read); the original was restored from $CachePath" } }
+                }
+                if (-not $freed) { return }
+                if ($pv.Verdict -eq 'AntivirusBlocked' -and $script:AvBlocked -gt 0) { $script:AvBlocked-- }
+            }
+            $replace = $true
+        }
+        elseif ($pv.Verdict -eq 'NotPE' -or $pv.Verdict -eq 'Truncated' -or $pv.Verdict -eq 'XredInfectedDamaged') {
             Add-Finding -Severity BLOCKER -Category 'Damaged program has a hidden good copy' -Item $program -Detail "$($pv.Detail); a working original exists as $(Split-Path -Leaf $CachePath)"
             if (Test-FixMode) {
                 if (-not (Move-ToQuarantine -LiteralPath $program -Reason 'damaged program replaced from its hidden original')) { return }

@@ -16,6 +16,7 @@ BeforeAll {
         Reset-ScanCounters
         $script:Quiet = $true
         $script:RegHook = $null
+        $script:VerdictHook = $null
         $null = Initialize-Session -Root (Join-Path $dir '_session') -FixMode ([bool]$Fix)
         return $dir
     }
@@ -422,6 +423,63 @@ Describe 'Invoke-FileScan' {
             Test-Path $tree.Cache3 | Should -BeTrue
             (Get-Hash "$($tree.App1).vh-replaced") | Should -Be (Get-Hash $tree.Orig1)
         }
+    }
+
+    Context 'a program the antivirus will not let us read, with its hidden original beside it' {
+        BeforeEach {
+            $fix = $true
+        }
+        AfterEach { $script:VerdictHook = $null }
+        It 'puts the hidden original back and removes the blocked file' {
+            $root = New-Workspace -Fix
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 21
+            $program = Join-Path $root 'app.exe'; New-TestXredWrapper -Path $program -OriginalPath $orig
+            $cache = Join-Path $root '._cache_app.exe'; Copy-Item $orig $cache
+            $blocked = $program
+            $script:VerdictHook = { param($p) if ($p -eq $blocked) { 'AntivirusBlocked' } }.GetNewClosure()
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            (Get-Hash $program) | Should -Be (Get-Hash $orig)
+            Test-Path $cache | Should -BeFalse
+            $script:Stats.ERROR | Should -Be 0
+            $script:Scan.RestoredFromCache | Should -Be 1
+            $script:AvBlocked | Should -Be 0
+            @($script:Findings | Where-Object { $_.Category -eq 'Blocked program has a hidden good copy' }).Count | Should -Be 1
+        }
+        It 'only reports it in scan mode' {
+            $root = New-Workspace
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 22
+            $program = Join-Path $root 'app.exe'; New-TestXredWrapper -Path $program -OriginalPath $orig
+            $cache = Join-Path $root '._cache_app.exe'; Copy-Item $orig $cache
+            $before = Get-Hash $program
+            $blocked = $program
+            $script:VerdictHook = { param($p) if ($p -eq $blocked) { 'AntivirusBlocked' } }.GetNewClosure()
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            $script:VerdictHook = $null
+            (Get-Hash $program) | Should -Be $before
+            Test-Path $cache | Should -BeTrue
+            @($script:Findings | Where-Object { $_.Category -eq 'Blocked program has a hidden good copy' }).Count | Should -Be 1
+            @($script:LogLines | Where-Object { $_ -match 'Would restore' }).Count | Should -Be 1
+        }
+        It 'leaves a blocked program alone when there is no hidden original' {
+            $root = New-Workspace -Fix
+            $orig = Join-Path $root 'orig.bin'; New-TestOriginalProgram -Path $orig -Seed 23
+            $program = Join-Path $root 'app.exe'; New-TestXredWrapper -Path $program -OriginalPath $orig
+            $before = Get-Hash $program
+            $blocked = $program
+            $script:VerdictHook = { param($p) if ($p -eq $blocked) { 'AntivirusBlocked' } }.GetNewClosure()
+            Invoke-FileScan -Roots @($root) -SkipDirectories @($script:Session.Root)
+            $script:VerdictHook = $null
+            (Get-Hash $program) | Should -Be $before
+            $script:AvBlocked | Should -Be 1
+            @($script:Findings | Where-Object { $_.Category -eq 'Blocked by antivirus' }).Count | Should -Be 1
+        }
+    }
+
+    It 'recognises the Windows "file contains a virus" error codes' {
+        Test-IsAntivirusBlock (New-Object System.IO.IOException('blocked', -2147024671)) | Should -BeTrue
+        Test-IsAntivirusBlock (New-Object System.IO.IOException('deleted', -2147024670)) | Should -BeTrue
+        Test-IsAntivirusBlock (New-Object System.IO.IOException('sharing violation', -2147024864)) | Should -BeFalse
+        Test-IsAntivirusBlock (New-Object System.UnauthorizedAccessException('denied')) | Should -BeFalse
     }
 
     It 'can be pointed at a single file' {
