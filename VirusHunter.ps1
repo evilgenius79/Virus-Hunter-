@@ -72,6 +72,8 @@
 
 .PARAMETER WorkDir
     Where logs, reports and the quarantine are kept. Default: C:\VirusHunter.
+    Each run makes its own dated folder there holding report.html (open it in
+    a browser), VirusHunter.log (plain text) and report.json (for programs).
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1
@@ -267,7 +269,7 @@ function Initialize-Session {
         [string]$Name = (Get-Date -Format 'yyyyMMdd_HHmmss')
     )
     $dir = Join-VHPath $Root $Name
-    $null = New-Item -ItemType Directory -Path $dir -Force
+    $null = [System.IO.Directory]::CreateDirectory($dir)
     $keyBytes = New-Object byte[] 32
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     $rng.GetBytes($keyBytes)
@@ -280,6 +282,7 @@ function Initialize-Session {
         ManifestPath  = (Join-VHPath $dir 'manifest.json')
         LogPath       = (Join-VHPath $dir 'VirusHunter.log')
         ReportPath    = (Join-VHPath $dir 'report.json')
+        HtmlPath      = (Join-VHPath $dir 'report.html')
         Fix           = $FixMode
         Key           = [Convert]::ToBase64String($keyBytes)
         Entries       = (New-Object System.Collections.Generic.List[object])
@@ -313,6 +316,77 @@ function Add-ManifestEntry {
     return $Entry['Id']
 }
 
+function ConvertTo-HtmlText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    return [System.Net.WebUtility]::HtmlEncode($Text)
+}
+
+function Get-HtmlReport {
+    # Builds the human-readable report: findings grouped by kind, then the log.
+    param([string]$Mode)
+    $groups = @(
+        @{ Key = 'MALWARE';  Title = 'Confirmed malware';        Help = 'Proven by the contents of the file or entry. Removed or repaired by -Fix.' },
+        @{ Key = 'BLOCKER';  Title = 'Stops programs starting';  Help = 'Repaired by -Fix where possible.' },
+        @{ Key = 'WEAKENED'; Title = 'Security setting lowered'; Help = 'Reset by -Fix.' },
+        @{ Key = 'DAMAGED';  Title = 'Damaged programs';         Help = 'No tool can repair these. Reinstall or download them again.' },
+        @{ Key = 'REVIEW';   Title = 'For you to review';        Help = 'Suspicious but not proven. Never changed automatically.' },
+        @{ Key = 'INFO';     Title = 'For information';          Help = '' }
+    )
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.AppendLine('<!DOCTYPE html>')
+    $null = $sb.AppendLine('<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">')
+    $null = $sb.AppendLine('<title>Virus Hunter report</title>')
+    $null = $sb.AppendLine('<style>')
+    $null = $sb.AppendLine('body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#1b1b1b;background:#fff;line-height:1.4}')
+    $null = $sb.AppendLine('h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 4px}')
+    $null = $sb.AppendLine('.meta,.help{color:#555;font-size:13px;margin:0 0 8px}')
+    $null = $sb.AppendLine('.counts span{display:inline-block;margin:8px 8px 0 0;padding:6px 10px;border-radius:4px;background:#eee;font-size:14px}')
+    $null = $sb.AppendLine('.counts .bad{background:#fde7e9}.counts .warn{background:#fff4ce}.counts .ok{background:#dff6dd}')
+    $null = $sb.AppendLine('table{border-collapse:collapse;width:100%;font-size:13px}')
+    $null = $sb.AppendLine('th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top;word-break:break-word}')
+    $null = $sb.AppendLine('th{background:#f3f3f3}td.item{font-family:Consolas,monospace}')
+    $null = $sb.AppendLine('pre{background:#f6f6f6;border:1px solid #ddd;padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-word}')
+    $null = $sb.AppendLine('</style></head><body>')
+    $null = $sb.AppendLine("<h1>Virus Hunter $(ConvertTo-HtmlText $script:VHVersion) report</h1>")
+    $null = $sb.AppendLine(('<p class="meta">{0} &middot; computer {1} &middot; user {2}<br>Mode: <b>{3}</b></p>' -f `
+            (ConvertTo-HtmlText ([string](Get-Date))), (ConvertTo-HtmlText $env:COMPUTERNAME), (ConvertTo-HtmlText $env:USERNAME), (ConvertTo-HtmlText $Mode)))
+
+    $s = $script:Stats
+    $null = $sb.AppendLine('<div class="counts">')
+    foreach ($c in @(
+            @{ Label = 'Confirmed malware'; Value = $s.MALWARE; Class = 'bad' },
+            @{ Label = 'Start blockers'; Value = $s.BLOCKER; Class = 'bad' },
+            @{ Label = 'Weakened settings'; Value = $s.WEAKENED; Class = 'warn' },
+            @{ Label = 'Damaged programs'; Value = $s.DAMAGED; Class = 'warn' },
+            @{ Label = 'To review'; Value = $s.REVIEW; Class = 'warn' },
+            @{ Label = 'Repairs made'; Value = $s.FIXED; Class = 'ok' },
+            @{ Label = 'Errors'; Value = $s.ERROR; Class = 'bad' })) {
+        $class = if ([int]$c.Value -gt 0) { $c.Class } else { '' }
+        $null = $sb.AppendLine(('<span class="{0}">{1}: <b>{2}</b></span>' -f $class, $c.Label, [int]$c.Value))
+    }
+    $null = $sb.AppendLine('</div>')
+    if ($script:Findings.Count -eq 0) { $null = $sb.AppendLine('<h2>Nothing was found.</h2>') }
+
+    foreach ($g in $groups) {
+        $rows = @($script:Findings | Where-Object { $_.Severity -eq $g.Key })
+        if ($rows.Count -eq 0) { continue }
+        $null = $sb.AppendLine(("<h2>{0} ({1})</h2>" -f (ConvertTo-HtmlText $g.Title), $rows.Count))
+        if ($g.Help) { $null = $sb.AppendLine(('<p class="help">{0}</p>' -f (ConvertTo-HtmlText $g.Help))) }
+        $null = $sb.AppendLine('<table><tr><th style="width:22%">What</th><th style="width:43%">Where</th><th>Details</th></tr>')
+        foreach ($r in $rows) {
+            $null = $sb.AppendLine(('<tr><td>{0}</td><td class="item">{1}</td><td>{2}</td></tr>' -f `
+                    (ConvertTo-HtmlText $r.Category), (ConvertTo-HtmlText $r.Item), (ConvertTo-HtmlText $r.Detail)))
+        }
+        $null = $sb.AppendLine('</table>')
+    }
+
+    $null = $sb.AppendLine('<h2>Full log</h2>')
+    $null = $sb.AppendLine('<pre>' + (ConvertTo-HtmlText ($script:LogLines.ToArray() -join "`n")) + '</pre>')
+    $null = $sb.AppendLine('</body></html>')
+    return $sb.ToString()
+}
+
 function Save-SessionFiles {
     # Writes the text log and the JSON report.
     if (-not $script:Session) { return }
@@ -336,6 +410,8 @@ function Save-SessionFiles {
             Findings = $script:Findings.ToArray()
         }
         [System.IO.File]::WriteAllText($script:Session.ReportPath, ($report | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+        # BOM on purpose: it makes every browser read the page as UTF-8.
+        [System.IO.File]::WriteAllText($script:Session.HtmlPath, (Get-HtmlReport -Mode $mode), (New-Object System.Text.UTF8Encoding($true)))
         Save-Manifest
     }
     catch {
@@ -356,8 +432,10 @@ function Join-VHPath {
     if ([string]::IsNullOrEmpty($Child)) { return $Parent }
     if ($Child -notmatch '^[A-Za-z]:') { $Child = $Child.TrimStart('\', '/') }
     else { return $Child }
-    $sep = [string][System.IO.Path]::DirectorySeparatorChar
     if ($Parent.EndsWith('\') -or $Parent.EndsWith('/')) { return ($Parent + $Child) }
+    # A bare drive ("C:") must become "C:\name", never the drive-relative "C:name".
+    if ($Parent -match '^[A-Za-z]:$') { return ($Parent + '\' + $Child) }
+    $sep = [string][System.IO.Path]::DirectorySeparatorChar
     return ($Parent + $sep + $Child)
 }
 
@@ -384,10 +462,18 @@ function Get-VHExtension {
     return ''
 }
 
+function Get-SystemDriveRoot {
+    # "C:\" - always with the trailing backslash. A bare "C:" followed by a
+    # name ("C:VirusHunter") means "relative to the current folder on C:",
+    # which is not what anyone wants here.
+    $drive = [string]$env:SystemDrive
+    if ([string]::IsNullOrWhiteSpace($drive)) { $drive = 'C:' }
+    return ($drive.TrimEnd('\', '/') + '\')
+}
+
 function Get-UserProfileDirectory {
     # Full paths of the folders under C:\Users.
-    $usersRoot = 'C:\Users'
-    if ($env:SystemDrive) { $usersRoot = Join-VHPath $env:SystemDrive 'Users' }
+    $usersRoot = (Get-SystemDriveRoot) + 'Users'
     if (-not (Test-VHPath $usersRoot -Container)) { return @() }
     try { return @([System.IO.Directory]::GetDirectories($usersRoot)) } catch { return @() }
 }
@@ -2969,8 +3055,8 @@ function Get-ScanRoot {
     $drives = @()
     try { $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady }) } catch { $drives = @() }
     if ($QuickScan) {
-        $usersRoot = if ($env:SystemDrive) { Join-VHPath $env:SystemDrive 'Users' } else { $null }
-        if ($usersRoot -and (Test-VHPath $usersRoot)) { $roots.Add($usersRoot) }
+        $usersRoot = (Get-SystemDriveRoot) + 'Users'
+        if (Test-VHPath $usersRoot -Container) { $roots.Add($usersRoot) }
         foreach ($d in $drives) { if ($d.DriveType -eq [System.IO.DriveType]::Removable) { $roots.Add($d.RootDirectory.FullName) } }
     }
     else {
@@ -3150,8 +3236,15 @@ function Invoke-VirusHunter {
     Save-SessionFiles
     if (-not $script:Quiet) {
         Write-Host ''
-        Write-Host "Log:    $($script:Session.LogPath)" -ForegroundColor Green
-        Write-Host "Report: $($script:Session.ReportPath)" -ForegroundColor Green
+        if (Test-VHPath $script:Session.LogPath -Leaf) {
+            Write-Host "Folder: $($script:Session.Dir)" -ForegroundColor Green
+            Write-Host "Log:    $($script:Session.LogPath)" -ForegroundColor Green
+            Write-Host "Report: $($script:Session.HtmlPath)" -ForegroundColor Green
+            Write-Host ''
+            Write-Host 'To read the report in your browser, paste this line and press Enter:' -ForegroundColor Green
+            Write-Host "  start `"`" `"$($script:Session.HtmlPath)`"" -ForegroundColor White
+        }
+        else { Write-Host "The log could NOT be written to $($script:Session.Dir)" -ForegroundColor Red }
     }
     return (Get-ExitCode)
 }
@@ -3176,12 +3269,12 @@ function Expand-PathArgument {
 }
 
 function Get-DefaultWorkDir {
-    if ($script:OnWindows -and $env:SystemDrive) { return (Join-VHPath $env:SystemDrive 'VirusHunter') }
+    if ($script:OnWindows) { return ((Get-SystemDriveRoot) + 'VirusHunter') }
     return (Join-VHPath ([System.IO.Path]::GetTempPath()) 'VirusHunter')
 }
 
 function Resolve-WorkDir {
-    # Returns a folder we can actually write to.
+    # Returns a folder we can actually write to, as a full absolute path.
     param([string]$Preferred)
     $candidates = @($Preferred)
     if ($env:LOCALAPPDATA) { $candidates += (Join-VHPath $env:LOCALAPPDATA 'VirusHunter') }
@@ -3189,11 +3282,14 @@ function Resolve-WorkDir {
     foreach ($c in $candidates) {
         if (-not $c) { continue }
         try {
-            $null = New-Item -ItemType Directory -Path $c -Force -ErrorAction Stop
-            $probe = Join-VHPath $c ('.write-test-' + [Guid]::NewGuid().ToString('N'))
+            # A relative -WorkDir is taken relative to the folder PowerShell is
+            # in; everything after this point uses the absolute form.
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c)
+            $null = [System.IO.Directory]::CreateDirectory($full)
+            $probe = Join-VHPath $full ('.write-test-' + [Guid]::NewGuid().ToString('N'))
             [System.IO.File]::WriteAllText($probe, 'x')
-            Remove-Item -LiteralPath $probe -Force
-            return $c
+            [System.IO.File]::Delete($probe)
+            return $full
         }
         catch { continue }
     }

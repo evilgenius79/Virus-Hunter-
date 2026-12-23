@@ -35,7 +35,15 @@ first, so a run can be rolled back with `-Undo`.
    ```
 6. Restart the PC, then run a full antivirus scan.
 
-Logs, the report and the quarantine are kept in `C:\VirusHunter\<date_time>\`.
+Each run makes its own folder, `C:\VirusHunter\<date_time>\`, and prints a line
+you can paste to open the report. Inside it:
+
+| File | What it is |
+|---|---|
+| `report.html` | The report to read. Opens in your browser, findings grouped by kind. |
+| `VirusHunter.log` | Everything that was printed on screen, as plain text. |
+| `report.json` | The same findings for other programs to read. |
+| `manifest.json`, `quarantine\`, `registry\` | Only after `-Fix`: what `-Undo` needs. Do not delete. |
 
 ### Other things it can do
 

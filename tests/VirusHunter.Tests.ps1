@@ -503,6 +503,9 @@ Describe 'Command-line analysis' {
         Get-VHExtension 'C:\x.y\noext' | Should -Be ''
         Get-VHExtension 'a"b<c>.scr' | Should -Be '.scr'
         Join-VHPath 'C:\Windows' 'System32' | Should -Match '^C:\\Windows.System32$'
+        Join-VHPath 'C:' 'VirusHunter' | Should -Be 'C:\VirusHunter'
+        Join-VHPath 'C:\' 'VirusHunter' | Should -Be 'C:\VirusHunter'
+        Join-VHPath 'd:' 'a\b.exe' | Should -Be 'd:\a\b.exe'
         Join-VHPath 'Z:\not there' 'a"b|c.exe' | Should -Match 'a"b\|c\.exe$'
     }
 
@@ -941,6 +944,76 @@ Describe 'Expand-PathArgument' {
     }
 }
 
+Describe 'Where logs and the quarantine go' {
+    It 'never builds a drive-relative path like "C:VirusHunter"' {
+        $saved = $env:SystemDrive
+        try {
+            foreach ($value in 'C:', 'C:\', 'D:', '') {
+                $env:SystemDrive = $value
+                $root = Get-SystemDriveRoot
+                $root | Should -Match '^[A-Za-z]:\\$'
+                ($root + 'Users') | Should -Match '^[A-Za-z]:\\Users$'
+            }
+        }
+        finally { $env:SystemDrive = $saved }
+    }
+    It 'turns the work folder into an absolute path that exists' {
+        $want = Join-Path $TestDrive ('wd-' + [Guid]::NewGuid().ToString('N'))
+        $got = Resolve-WorkDir -Preferred $want
+        [System.IO.Path]::IsPathRooted($got) | Should -BeTrue
+        Test-Path -LiteralPath $got -PathType Container | Should -BeTrue
+    }
+    It 'resolves a relative work folder against the current folder' {
+        $here = Join-Path $TestDrive ('cwd-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $here
+        Push-Location -LiteralPath $here
+        try { $got = Resolve-WorkDir -Preferred 'logs-here' } finally { Pop-Location }
+        [System.IO.Path]::IsPathRooted($got) | Should -BeTrue
+        $got | Should -Be (Join-Path $here 'logs-here')
+        Test-Path -LiteralPath $got -PathType Container | Should -BeTrue
+    }
+    It 'writes the log and report exactly where the session says' {
+        $root = Join-Path $TestDrive ('s-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $root
+        $script:Quiet = $true
+        $null = @(Invoke-VirusHunter -ScanRoots @($root) -NoSystemChecks $true -SessionRoot (Resolve-WorkDir -Preferred (Join-Path $root '_vh')))
+        [System.IO.Path]::IsPathRooted($script:Session.LogPath) | Should -BeTrue
+        [System.IO.File]::Exists($script:Session.LogPath) | Should -BeTrue
+        [System.IO.File]::Exists($script:Session.ReportPath) | Should -BeTrue
+        [System.IO.File]::Exists($script:Session.HtmlPath) | Should -BeTrue
+    }
+}
+
+Describe 'HTML report' {
+    It 'lists the findings by kind and escapes whatever they contain' {
+        $dir = New-Workspace
+        Add-Finding -Severity MALWARE -Category 'Xred-infected program' -Item 'C:\Tools\a & b\<script>alert(1)</script>.exe' -Detail 'original is "embedded"'
+        Add-Finding -Severity DAMAGED -Category 'Damaged program' -Item 'D:\x.exe' -Detail 'empty'
+        Add-Finding -Severity REVIEW -Category 'Startup entry' -Item 'HKLM\...\Run -> Thing' -Detail 'odd'
+        Save-SessionFiles
+        Test-Path -LiteralPath $script:Session.HtmlPath | Should -BeTrue
+        $html = [System.IO.File]::ReadAllText($script:Session.HtmlPath)
+        $html | Should -Match '<!DOCTYPE html>'
+        $html | Should -Match 'Confirmed malware \(1\)'
+        $html | Should -Match 'Damaged programs \(1\)'
+        $html | Should -Match 'For you to review \(1\)'
+        $html | Should -Match 'SCAN ONLY'
+        $html | Should -Match '&lt;script&gt;alert\(1\)&lt;/script&gt;'
+        $html | Should -Not -Match '<script>'
+        $html | Should -Match 'a &amp; b'
+        $html.IndexOf('Confirmed malware (1)') | Should -BeLessThan $html.IndexOf('Damaged programs (1)')
+        # every table, row and cell that is opened is closed again
+        foreach ($tag in 'table', 'tr', 'td', 'h2', 'pre') {
+            ([regex]::Matches($html, "<$tag[ >]").Count) | Should -Be ([regex]::Matches($html, "</$tag>").Count)
+        }
+    }
+    It 'says so when nothing was found' {
+        $null = New-Workspace
+        Save-SessionFiles
+        [System.IO.File]::ReadAllText($script:Session.HtmlPath) | Should -Match 'Nothing was found'
+    }
+}
+
 Describe 'Script hygiene' {
     BeforeAll { $scriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'VirusHunter.ps1' }
     It 'parses without errors' {
@@ -966,6 +1039,31 @@ Describe 'Script hygiene' {
 Describe 'On real Windows' -Skip:($env:OS -ne 'Windows_NT') {
     BeforeAll {
         function Show-Errors { return (@($script:LogLines | Where-Object { $_ -match '\[ERROR' }) -join "`n") }
+    }
+
+    It 'uses real, absolute default locations' {
+        Get-DefaultWorkDir | Should -Be ($env:SystemDrive.TrimEnd('\') + '\VirusHunter')
+        @(Get-UserProfileDirectory).Count | Should -BeGreaterThan 0
+        foreach ($d in @(Get-UserProfileDirectory)) { $d | Should -Match '^[A-Za-z]:\\Users\\' }
+        @(Get-ScanRoot -Requested $null -QuickScan $true) | Should -Contain ($env:SystemDrive.TrimEnd('\') + '\Users')
+    }
+    It 'writes its log where it says when started the way the README shows (no -WorkDir)' {
+        # The exact failure reported from the field: launched from some other
+        # folder, the log path printed was not where the files really were.
+        $scan = Join-Path $TestDrive ('launch-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $scan
+        $scriptPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'VirusHunter.ps1'
+        $exe = (Get-Process -Id $PID).Path
+        Push-Location -LiteralPath $scan
+        try { $out = & $exe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Path $scan -SkipSystemChecks 2>&1 | Out-String }
+        finally { Pop-Location }
+        $out | Should -Match 'Log:\s+[A-Za-z]:\\VirusHunter\\\d{8}_\d{6}\\VirusHunter\.log'
+        $m = [regex]::Match($out, 'Log:\s+(\S.*VirusHunter\.log)')
+        $m.Success | Should -BeTrue
+        $logPath = $m.Groups[1].Value.Trim()
+        [System.IO.File]::Exists($logPath) | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $scan 'VirusHunter') | Should -BeFalse
+        Remove-Item -LiteralPath (Split-Path $logPath -Parent) -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     It 'reads the real registry' {
