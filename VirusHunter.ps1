@@ -3242,7 +3242,7 @@ function Invoke-VirusHunter {
             Write-Host "Report: $($script:Session.HtmlPath)" -ForegroundColor Green
             Write-Host ''
             Write-Host 'To read the report in your browser, paste this line and press Enter:' -ForegroundColor Green
-            Write-Host "  start `"`" `"$($script:Session.HtmlPath)`"" -ForegroundColor White
+            Write-Host "  Invoke-Item `"$($script:Session.HtmlPath)`"" -ForegroundColor White
         }
         else { Write-Host "The log could NOT be written to $($script:Session.Dir)" -ForegroundColor Red }
     }
