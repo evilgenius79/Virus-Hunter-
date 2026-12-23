@@ -1,159 +1,185 @@
-# Synaptics.exe Trojan Removal Tool
+# Virus Hunter
 
 [![validate](https://github.com/evilgenius79/Virus-Hunter-/actions/workflows/validate.yml/badge.svg)](https://github.com/evilgenius79/Virus-Hunter-/actions/workflows/validate.yml)
 
-A defensive PowerShell remediation script for the **"Synaptics.exe" trojan**
-(also known as **Xred**) — a malware family that disguises itself as the
-legitimate Synaptics touchpad driver, **infects your other programs** (keeping
-the clean original beside them as `._cache_<name>.exe`), spreads via USB drives
-and infected Office documents, hides your real files, and adds itself to Windows
-startup. It also cleans the **generic USB shortcut-worm pattern** (hidden
-folders replaced by decoy `.lnk` files, hidden script droppers) used by families
-like Jenxcus/Houdini and Gamarue.
+A PowerShell repair tool for the **"Synaptics.exe" worm (Xred)** and for the
+other common reasons programs stop opening after an infection.
 
-> **How it decides what's malicious (trust model):** a file matching the
-> malware's names is treated as **genuine only if it carries a valid
-> Authenticode signature whose subject CN is "Synaptics."** This is stronger
-> than trusting a file just because it lives in `C:\Program Files\Synaptics\` —
-> it catches malware that drops *into* Program Files, and avoids deleting a
-> legitimately signed file found elsewhere. As an extra guard, the tool will
-> **never delete** anything inside `C:\Program Files\Synaptics\`.
-> Where a heuristic isn't certain (visible scripts on a USB root, unfamiliar
-> WMI consumers or IFEO debuggers), the tool **flags for manual review instead
-> of deleting**.
+Xred disguises itself as the Synaptics touchpad driver. It **wraps your
+programs**: each infected `.exe` is replaced by a copy of the worm that carries
+your real program inside it. Antivirus then blocks or deletes those files, so
+the programs "just don't open" any more. Virus Hunter takes the original
+program back out of the infected file and puts it where it was.
 
-## What it does
+**It only scans and reports unless you add `-Fix`.** Everything `-Fix` removes
+goes into a quarantine folder, and every registry key it edits is exported
+first, so a run can be rolled back with `-Undo`.
 
-1. **Requires Administrator rights** and refuses to run without them.
-2. **Creates a System Restore checkpoint** first (on live runs), so you can roll
-   back if needed.
-3. **Finds and kills** `Synaptics` / `wszui` / `wszqms` / `wszust` processes that
-   are *not* validly signed by Synaptics — sweeping repeatedly, because these
-   worms often run as watchdog pairs that restart each other. Files it can't
-   delete because they're still locked are **scheduled for deletion at the next
-   reboot**.
-4. **Repairs infected programs** — where Xred wrapped one of your `.exe` files
-   and kept the clean original as `._cache_<name>.exe`, the infected file is
-   replaced with the clean copy, so you get your program back instead of losing
-   it.
-5. **Removes persistence** beyond the basics:
-   - Malicious **scheduled tasks** and **services**.
-   - Registry **`Run` / `RunOnce`** entries under `HKCU` and `HKLM`, plus the
-     old **`Load` / `Run`** values under the HKCU Windows key.
-   - Hijacked **Winlogon** `Shell` / `Userinit` values (repaired to defaults).
-   - Malicious **Startup-folder** shortcuts.
-   - Malicious **WMI event subscriptions** and **IFEO "Debugger"** hijacks
-     (unfamiliar but non-family ones are flagged for review, not removed).
-6. **Cleans the Office/Excel infection vector** — removes malicious files from
-   the **XLSTART** folders and resets the macro-security keys (`AccessVBOM`,
-   `VBAWarnings`) the worm lowers. Without this, Excel can reinfect the machine.
-7. **Cleans removable (USB) drives** — unsigned `Synaptics*.exe` droppers,
-   `autorun.inf`, decoy `.lnk` shortcuts (including ones masquerading as your
-   hidden folders or launching script hosts), hidden script droppers, and
-   "folder-icon" worm copies named after real folders. USB *hard drives* show
-   up to Windows as fixed disks, not removable — add them with
-   `-AlsoScanDrives D,E`.
-8. **Deletes** the known malicious folders/files and the executables of the
-   processes it terminated.
-9. **Repairs the hosts file** — removes entries that blackhole antivirus or
-   Windows-update domains (a backup of the original is saved first).
-10. **(Optional) Confirms via VirusTotal** — with `-VirusTotalApiKey`, looks up
-    the SHA256 of each detected file and logs its detection ratio. Read-only; it
-    never changes what the tool deletes, and it paces requests to respect the
-    free-tier rate limit.
-11. **Repairs Explorer** so hidden files and extensions show again, then
-    **un-hides** files the malware marked Hidden/System (it only clears the
-    attributes — it never deletes your data).
-12. **Writes a detailed log** to your Desktop.
+## Quick start
 
-## How to run it safely (step by step for a layperson)
-
-1. **Save the file.** Download `Remove-SynapticsTrojan.ps1` to your Desktop.
-
-2. **Open PowerShell as Administrator.**
-   - Click the Start button, type **PowerShell**.
-   - **Right-click** "Windows PowerShell" and choose **"Run as administrator"**.
-   - Click **Yes** if Windows asks for permission.
-
-3. **Go to your Desktop** inside the blue PowerShell window by typing this and
-   pressing Enter:
+1. Download `VirusHunter.ps1` to your Desktop.
+2. Click Start, type **PowerShell**, right-click *Windows PowerShell* and choose
+   **Run as administrator**.
+3. Go to the Desktop:
    ```powershell
    cd "$env:USERPROFILE\Desktop"
    ```
-
-4. **Do a safe test run first (changes nothing).** This shows you exactly what
-   the tool *would* remove, without deleting anything:
+4. **Scan first** (changes nothing):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\Remove-SynapticsTrojan.ps1 -DryRun
+   powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1
    ```
-   Read the output. Lines marked `WOULD ...` are what it plans to do.
-
-5. **Run it for real** once you're comfortable:
+   Lines marked `WOULD` are what a repair run would do.
+5. **Repair**:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\Remove-SynapticsTrojan.ps1
+   powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1 -Fix
    ```
+6. Restart the PC, then run a full antivirus scan.
 
-6. **Check the log.** A file like
-   `SynapticsTrojan-Cleanup_YYYYMMDD_HHMMSS.log` is saved on your Desktop with a
-   full record of what was found, terminated, and deleted.
+Logs, the report and the quarantine are kept in `C:\VirusHunter\<date_time>\`.
 
-7. **Finish up.** Restart your computer, then run a **full scan with a reputable
-   antivirus** (Windows Defender is fine). This script is a focused remediation
-   aid, not a complete replacement for antivirus software.
+### Other things it can do
 
-### Tips
-- If you see a red message about Administrator rights, you skipped step 2 —
-  re-open PowerShell with **Run as administrator**.
-- The `-ExecutionPolicy Bypass` part only affects that single run; it does not
-  weaken your system's settings permanently.
-- Keep the log file in case you need to show what was removed.
+```powershell
+# Why won't this one program start?
+powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1 -Diagnose "D:\Tools\thing.exe"
+
+# Scan only one drive or folder (a USB hard drive, a network share...)
+powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1 -Path D:
+
+# Several: one quoted, comma-separated list
+powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1 -Path "D:,E:\Installers"
+
+# Put back everything a repair run changed
+powershell -ExecutionPolicy Bypass -File .\VirusHunter.ps1 -Undo "C:\VirusHunter\20260101_120000"
+```
+
+## If your antivirus gets in the way
+
+An infected program still contains your real program, but antivirus treats the
+whole file as the worm. Two things follow:
+
+- **Files it already removed** are listed under *Files removed by Microsoft
+  Defender*. Restore the ones you need from *Windows Security > Virus & threat
+  protection > Protection history*, then run `-Fix`.
+- **Files it blocks during the scan** show up as *Blocked by antivirus*. The
+  tool cannot repair a file it is not allowed to read. Turn real-time
+  protection off for the few minutes `-Fix` runs, turn it back on, and run a
+  full scan afterwards.
+
+## What it looks for
+
+| Finding | What `-Fix` does |
+|---|---|
+| **Xred-infected program** (has the original inside) | Extracts the original, puts it in place, quarantines the infected file |
+| **Program missing, hidden original found** (`._cache_<name>.exe` left behind after antivirus deleted the wrapper) | Renames the hidden original back |
+| **The worm itself** - `Synaptics.exe`, `~$cache1`, its folders, its startup entries, its running processes | Ends the process, quarantines the files, removes the entries |
+| **Xred-infected workbook** (`.xlsm`) | Saves a macro-free `.xlsx` (sheets un-hidden), quarantines the `.xlsm` |
+| **Neshta / Ramnit infected files** | Reported only - use an antivirus that disinfects them. The Neshta body `svchost.com` is quarantined |
+| **Broken `.exe` / `.bat` / `.cmd` / `.com` start command** (for example Neshta's `svchost.com` hook) | Resets to the Windows default, removes per-user overrides |
+| **Programs blocked by a dead "debugger" entry** (Image File Execution Options) | Removes the entry |
+| **Policy locks** - Task Manager, Registry Editor, CMD, Run, `DisallowRun` / `RestrictRun` | Removes the lock (left alone on a domain-joined PC) |
+| **hosts lines that block antivirus or Windows Update** | Removes those lines (a copy of the file is kept) |
+| **Office macro security lowered** (`AccessVBOM`, `VBAWarnings`) | Resets to the safe values |
+| **USB drives** - `autorun.inf` that starts malware, shortcut-worm decoys | Quarantines them, un-hides the real folder |
+| **Damaged programs** - empty, zero-filled, cut short, not a program at all | Reported only (reinstall them) |
+| **Suspicious but unproven** - odd startup entries, scheduled tasks, services, WMI consumers, a replaced Windows shell, `AppInit_DLLs`, Defender policies and broad exclusions, software-restriction rules, proxy settings | **Never changed.** Listed as `REVIEW` for you to decide |
+
+A file or registry entry is only treated as malware when its **contents** prove
+it (the worm's own resource markers, or a startup entry that launches such a
+file). Names alone are not enough, so a genuine Synaptics touchpad, audio or
+fingerprint driver is left alone.
 
 ## Parameters
 
 | Parameter | Description |
 |---|---|
-| `-DryRun` | Report-only. Makes **no** changes. Use this first. |
-| `-LogPath <path>` | Where to write the log (defaults to the Desktop). |
-| `-ScanRemovableDrives` | Also scan USB drive roots for droppers (on by default). |
-| `-AlsoScanDrives D,E` | Extra drive letters to treat like removable drives (USB hard drives report as fixed disks). The system drive is refused. |
-| `-NoRestorePoint` | Skip creating the System Restore checkpoint on live runs. |
-| `-VirusTotalApiKey <key>` | Optional. Look up detected files' SHA256 on VirusTotal and log the detection ratio (read-only). |
+| *(none)* | Scan everything and report. Changes nothing. |
+| `-Fix` | Apply repairs. Needs Administrator. |
+| `-Path <folders>` | Scan these folders or drives instead of every drive. Several: `-Path "D:,E:\Installers"`. |
+| `-Quick` | Scan only `C:\Users` and removable drives. |
+| `-IncludeDll` | Also inspect `.dll` files (slower; only helps the Ramnit check). |
+| `-SkipFileScan` | System checks only. |
+| `-SkipSystemChecks` | File scan only. |
+| `-NoRestorePoint` | With `-Fix`: do not create a System Restore point first. |
+| `-Diagnose <files>` | Explain what stops the given program(s) from starting. Read-only. |
+| `-Undo <session folder>` | Put back the quarantined files and registry keys of an earlier `-Fix` run. |
+| `-WorkDir <folder>` | Where logs and the quarantine go (default `C:\VirusHunter`). |
+
+By default the scan covers every fixed and removable drive except the Windows
+folder. It does not follow junctions, and it skips cloud-only (OneDrive
+placeholder) files so nothing is downloaded.
 
 ## Exit codes
 
-The script's exit code tells you the outcome at a glance (useful for scheduled
-runs and technicians):
-
 | Code | Meaning |
 |---|---|
-| `0` | Nothing malicious found. |
-| `1` | Not run as Administrator — nothing was scanned. |
-| `2` | Infections were found (and removed, unless `-DryRun`). Check the log. |
-| `3` | One or more errors occurred — read the log before assuming the machine is clean. |
+| `0` | Nothing found. |
+| `1` | `-Fix` or `-Undo` was used without Administrator rights. |
+| `2` | Malware, a start blocker, a weakened setting or a damaged program was found (and repaired, with `-Fix`). See the log. |
+| `3` | One or more errors occurred - read the log before trusting the result. |
 
 ## Known limitations
 
-- **Infected Office documents are not repaired.** Xred can inject macros into
-  workbooks themselves. Detecting that reliably requires parsing VBA streams,
-  which is beyond a remediation script — after cleanup, re-scan your `.xls` /
-  `.xlsm` files with your antivirus and be suspicious of workbooks that grew in
-  size around the infection date.
-- **`AppData` is not un-hidden.** The un-hide step deliberately skips `AppData`
-  (many things there are legitimately hidden). If the worm hid something there
-  specifically, un-hide it manually.
-- This is a **focused remediation aid, not an antivirus**. Follow up with a
-  full AV scan after rebooting.
+- **A focused repair tool, not an antivirus.** It recognises Xred by content and
+  Neshta / Ramnit by their well-known markers. Anything else is out of scope.
+- **Only the wrapper is removed.** The program that comes back is whatever Xred
+  wrapped. If you first got infected by running a trojanized download, that
+  download is "restored" too. The log shows whether each restored program is
+  signed; scan unsigned ones before trusting them.
+- **Workbooks may have lost data when they were infected.** The macro is removed
+  and every sheet is made visible again (including any you had hidden on
+  purpose), but data the worm destroyed cannot be brought back.
+- **Neshta and Ramnit infections are not repaired.**
+- **`-Undo` puts the infected files back** - that is what undoing a repair
+  means. It keeps the repaired copy beside it as `<name>.vh-replaced`.
+- Quarantined files are encrypted so they cannot be run by accident. The key is
+  in the session's `manifest.json`; this is a safety measure, not secrecy.
 
-## Development & testing
+## What changed from version 1 (`Remove-SynapticsTrojan.ps1`)
 
-Every push runs a GitHub Actions workflow on a Windows runner that parses the
-script under both Windows PowerShell 5.1 and PowerShell 7, lints it with
-PSScriptAnalyzer, and runs the Pester unit tests in `tests/`. Dot-sourcing the
-script (`. .\Remove-SynapticsTrojan.ps1`) loads its functions without
-performing any cleanup, which is what the tests rely on.
+- **Scan-only is now the default.** `-DryRun` is gone; add `-Fix` to repair.
+- **Infected programs are repaired from the file itself**, on every drive.
+  Version 1 only repaired a program when a `._cache_` copy sat beside it (the
+  worm makes that copy when the infected program is run) and only looked in
+  the user profile, so it missed most infected programs.
+- **Detection is by content, not by the name "Synaptics".** Version 1 could
+  remove a real driver's service or startup entry when it was not signed by
+  Synaptics itself.
+- **Quarantine and `-Undo`** replace outright deletion.
+- **New checks** for the reasons programs will not start (file associations,
+  IFEO, policy locks, damaged files, antivirus removals) and a `-Diagnose` mode.
+- It no longer un-hides every hidden file in your profile or changes Explorer's
+  "show hidden files" settings.
+
+## Development and testing
+
+`tests/` holds a Pester suite. It builds small harmless stand-ins for infected
+files (empty program shells carrying only the resource *names* the scanner
+looks for) and runs the registry checks against an in-memory registry, so
+running the tests changes nothing on the machine.
+
+```powershell
+Install-Module Pester -Scope CurrentUser -MinimumVersion 5.5
+Invoke-Pester -Path .\tests -Output Detailed
+```
+
+Every push runs the suite on a Windows runner under both Windows PowerShell 5.1
+and PowerShell 7, plus PSScriptAnalyzer. A few tests need a real Windows (the
+live registry, signed system files) and are skipped on other systems.
+Dot-sourcing the script (`. .\VirusHunter.ps1`) loads its functions without
+running anything.
+
+## References
+
+- eSentire TRU, *XRed Backdoor: The Hidden Threat in Trojanized Programs* -
+  install path, Run key, mutex, USB and workbook behaviour.
+- [SineStriker/synaptics-recover](https://github.com/SineStriker/synaptics-recover) -
+  an open-source C++ recovery tool. The `EXEVSNX` / `EXERESX` resource markers
+  and the workbook clean-up steps used here were checked against it.
+- BlackBerry, Virus Bulletin and Dr.Web write-ups of Neshta; Trend Micro and
+  CERT Polska write-ups of Ramnit.
 
 ## Disclaimer
 
-This tool is provided for legitimate cleanup of systems you own or are
-authorized to administer. Always test with `-DryRun` first and keep backups of
-important data.
+For cleaning up computers you own or are authorised to administer. Scan first,
+and keep backups of important data.
